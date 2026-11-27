@@ -48,6 +48,25 @@ logger = get_logger("pi05_vla_server")
 # NOTE: an embodiment added here must also be registered in the client's
 # ``_ENCODE_OBS`` (obs encoding); the two registries are kept in sync manually.
 PI05_EMBODIMENTS: dict[str, dict] = {
+    "behavior": {
+        "num_action_chunks": 32,
+        "action_dim": 23,
+        "precision": "bf16",
+        "num_steps": 5,
+        "use_proprio": True,
+        "add_value_head": False,
+        "openpi": {
+            "config_name": "pi05_behavior",
+            "mode": "vla",
+            "discrete_state_input": True,
+            "torch_compile": False,
+            "num_images_in_input": 3,
+            "action_chunk": 32,
+            "action_env_dim": 23,
+            "num_steps": 5,
+            "add_value_head": False,
+        },
+    },
     # End-to-end policy-chain smoke only (real weights, one prediction);
     # simulation task success rates have not yet been established.
     "robodojo": {

@@ -30,7 +30,7 @@ from robots.robotwin.robot_spec import (
 from rpent.robots import enumerate_robots, get_robot_spec
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 
-EXPECTED_ROBOTS = (
+DASHBOARD_ROBOTS = (
     "dual_franka",
     "franka",
     "libero",
@@ -39,8 +39,10 @@ EXPECTED_ROBOTS = (
     "robotwin",
     "yam",
 )
+EXPECTED_ROBOTS = ("behavior", *DASHBOARD_ROBOTS)
 
 PROMPT_VARIABLES = {
+    "behavior": {"task": "turn on the radio", "instance": 301},
     "yam": {
         "task_id": 1,
         "seed": 0,
@@ -194,7 +196,7 @@ def test_libero_prompts_observe_task_before_reading_memory(
     )
 
 
-@pytest.mark.parametrize("robot_name", EXPECTED_ROBOTS)
+@pytest.mark.parametrize("robot_name", DASHBOARD_ROBOTS)
 def test_dashboard_metadata_has_consistent_fields_and_runtime_components(
     robot_name: str,
 ) -> None:

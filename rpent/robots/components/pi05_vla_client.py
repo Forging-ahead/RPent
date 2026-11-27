@@ -189,10 +189,22 @@ def _encode_obs_yam(env_obs: dict) -> dict:
     }
 
 
+def _encode_obs_behavior(obs: dict) -> dict:
+    """Public RLinf observations already include the single-environment batch."""
+    states = np.asarray(obs["states"])
+    if states.shape != (1, 61) or not np.isfinite(states).all():
+        raise ValueError("Expected one public BEHAVIOR frame with 61 state values.")
+    return {
+        key: obs[key]
+        for key in ("main_images", "wrist_images", "states", "task_descriptions")
+    }
+
+
 # NOTE: an embodiment registered here must also exist in the server's
 # ``PI05_EMBODIMENTS`` (and ``PI05_ROBOT_PLATFORMS`` if it sets ROBOT_PLATFORM);
 # the two registries are kept in sync manually.
 _ENCODE_OBS: dict[str, Any] = {
+    "behavior": _encode_obs_behavior,
     "libero": _encode_obs_libero,
     "robodojo": _encode_obs_robodojo,
     "franka": _encode_obs_franka,
