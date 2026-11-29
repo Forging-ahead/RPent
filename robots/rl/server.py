@@ -194,6 +194,8 @@ def _preload_simulator(environment: str, assets_path: str | None) -> None:
         import torch  # noqa: F401
 
         from robots.rl.envs import libero  # noqa: F401
+    elif environment == "maniskill":
+        import mani_skill.envs  # noqa: F401
     elif environment == "metaworld":
         os.environ.setdefault("MUJOCO_GL", "egl")
         os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
@@ -267,6 +269,18 @@ class _WorkerSessionHost:
         output_dir: str | None = None,
     ):
         env_name = self.environment
+        if env_name == "maniskill":
+            from robots.rl.envs.maniskill import LocalManiSkillEnv
+
+            return LocalManiSkillEnv(
+                task_name=str(task["task_name"]),
+                seed=int(task["seed"]),
+                max_episode_steps=max_episode_steps,
+                render_device=0
+                if self.gpu is not None
+                and os.environ.get("CUDA_VISIBLE_DEVICES") == str(self.gpu)
+                else self.gpu,
+            )
         if env_name == "metaworld":
             from robots.rl.envs.metaworld import LocalMetaWorldEnv
 
@@ -1543,13 +1557,22 @@ def _raise_nofile_limit(target: int = 1048576) -> None:
 
 def main() -> None:
     _raise_nofile_limit()
+    environments = (
+        "libero",
+        "robotwin",
+        "robocasa",
+        "robodojo",
+        "metaworld",
+        "robolab",
+        "maniskill",
+    )
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
 
     p_serve = sub.add_parser("serve", help="Run the HTTP warm worker pool server")
     p_serve.add_argument(
         "--env",
-        choices=("libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab"),
+        choices=environments,
         required=True,
     )
     p_serve.add_argument("--host", default="127.0.0.1")
@@ -1571,7 +1594,7 @@ def main() -> None:
     )
     p_router.add_argument(
         "--env",
-        choices=("libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab"),
+        choices=environments,
         required=True,
     )
     p_router.add_argument("--host", default="127.0.0.1")
@@ -1582,7 +1605,7 @@ def main() -> None:
     p_worker = sub.add_parser("worker", help="Internal persistent GPU worker process")
     p_worker.add_argument(
         "--env",
-        choices=("libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab"),
+        choices=environments,
         required=True,
     )
     p_worker.add_argument("--socket", required=True)

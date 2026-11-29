@@ -96,7 +96,8 @@ def test_geometry_backproject_and_png():
 
 
 @pytest.mark.parametrize(
-    "env", ["libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab"]
+    "env",
+    ["libero", "robotwin", "robocasa", "robodojo", "metaworld", "robolab", "maniskill"],
 )
 def test_prompts_all_envs(env: str):
     sys_p, usr_m = render_prompts(env, reasoning=True, max_actions_per_call=3)
@@ -326,9 +327,10 @@ def test_harness_v2_centimeters_preserves_jaw_mm():
         ("robodojo", ["none", "all", "cam_head", "cam_left_wrist", "cam_right_wrist"]),
         ("robolab", ["none", "all", "over_shoulder_left_camera", "wrist_cam"]),
         ("metaworld", ["none", "all", "corner2", "gripperPOV"]),
+        ("maniskill", ["none", "all", "base_camera"]),
     ],
 )
-def test_harness_v2_observe_enum_and_prompts_all_6_envs(
+def test_harness_v2_observe_enum_and_prompts_all_envs(
     env: str, expected_observe: list[str]
 ):
     from robots.rl.toolkit import openai_tool_schemas
@@ -390,7 +392,7 @@ def test_harness_v2_observe_enum_and_prompts_all_6_envs(
     assert parsed["observe"] == expected_observe[-1]
 
 
-def test_harness_v2_f1_f2_f3_f5_toolkit_across_all_6_envs(monkeypatch):
+def test_harness_v2_f1_f2_f3_f5_toolkit_across_all_envs(monkeypatch):
     import io
     import json
 
@@ -406,6 +408,7 @@ def test_harness_v2_f1_f2_f3_f5_toolkit_across_all_6_envs(monkeypatch):
         "libero": ((1024, 1024), (512, 512), False, 42.5),
         "robocasa": ((1024, 1024), (512, 512), False, 51.0),
         "metaworld": ((1024, 1024), (512, 512), False, 35.3),
+        "maniskill": ((768, 1024), (384, 512), False, 36.0),
         "robolab": ((720, 1280), (432, 768), False, 64.2),
         "robotwin": ((240, 320), (240, 320), True, {"left": 22.4, "right": 58.1}),
         "robodojo": ((480, 640), (480, 640), True, {"left": 18.0, "right": 88.0}),
@@ -547,6 +550,20 @@ def test_harness_v2_f1_f2_f3_f5_toolkit_across_all_6_envs(monkeypatch):
                     }
                 )
 
+        if env_name == "maniskill":
+            from robots.rl.envs.maniskill import ManiSkillRLPrimitives
+
+            _FakePrimitives.tool_profile = staticmethod(
+                ManiSkillRLPrimitives.tool_profile
+            )
+            _FakePrimitives._display_shape = ManiSkillRLPrimitives._display_shape
+            _FakePrimitives.tool_capabilities = {
+                "gripper": True,
+                "dual_arm": False,
+                "segment": True,
+                "rgb_cameras": cams,
+                "depth_cameras": cams,
+            }
         monkeypatch.setattr("robots.rl.toolkit.primitive_owner", lambda _: _FakePrimitives)
 
         # 1) Default include_jaw_mm=False and image_size=None (F2 + F3 off + F5 opening)
