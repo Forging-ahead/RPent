@@ -237,11 +237,16 @@ class _WorkerSessionHost:
             include_jaw_mm=include_jaw_mm,
         )
         self._toolkit = toolkit
+        has_gripper = bool(
+            getattr(toolkit._primitives, "tool_capabilities", {}).get("gripper", True)
+        )
+        effective_jaw_mm = include_jaw_mm and has_gripper
+        toolkit.include_jaw_mm = effective_jaw_mm
         sys_prompt, usr_msg = render_prompts(
             self.environment,
             reasoning=reasoning,
             max_actions_per_call=max_actions,
-            include_jaw_mm=include_jaw_mm,
+            include_jaw_mm=effective_jaw_mm,
         )
         init_obs = toolkit.initial_observation()
         init_state_id = self._backend.extract_init_state_id(task, env)

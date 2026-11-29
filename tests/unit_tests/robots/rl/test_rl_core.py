@@ -1312,3 +1312,69 @@ def test_stage_shm_rewrite_staged_venv(tmp_path):
     assert (site / "__editable__.rpent-0.1.0.pth").read_text().strip() == str(stage_root / "RPent")
     assert (site / "rlinf-source.pth").read_text().strip() == str(stage_root / "RLinf")
     assert (venv / "bin" / "pytest").read_text().startswith(f"#!{venv}/bin/python\n")
+
+
+def test_worker_open_gates_jaw_mm_prompt_for_gripperless_maniskill(monkeypatch):
+    from robots.rl.geometry import Coordinates
+    from robots.rl.perception import RecordedPerception
+    from robots.rl.pool.worker import _WorkerSessionHost
+
+    class _FakeEnv:
+        terminated = False
+        truncated = False
+
+        def get_task_language(self) -> str:
+            return "Draw an SVG shape"
+
+    def _make_primitives(has_gripper: bool):
+        class _FakeManiSkillPrimitives(RecordedPerception):
+            cameras = ("base_camera",)
+            tool_capabilities = {
+                "gripper": has_gripper,
+                "dual_arm": False,
+                "segment": has_gripper,
+                "rgb_cameras": ("base_camera",),
+                "depth_cameras": ("base_camera",),
+            }
+
+            def __init__(self, *, env, sam3_client, state, check_cancelled, **kwargs):
+                self._init_perception(
+                    env=env,
+                    sam3_client=sam3_client,
+                    state=state,
+                    check_cancelled=check_cancelled,
+                    max_episode_steps=100,
+                )
+                self.coordinates = Coordinates(
+                    origin=np.zeros(3), rotation=np.eye(3), table_height_m=0.0, version=0
+                )
+
+            def native_success(self) -> bool:
+                return False
+
+            def robot_state(self):
+                return {"pose": {"xyz": [0.1, 0.2, 0.3], "orientation_rpy": [0.0, 0.0, 0.0]}}
+
+            def capture(self, camera: str):
+                rgb = np.full((64, 64, 3), 100, dtype=np.uint8)
+                world = np.ones((64, 64, 3), dtype=np.float32)
+                return rgb, world, {"height": 64, "width": 64}
+
+        return _FakeManiSkillPrimitives
+
+    for has_gripper in (False, True):
+        monkeypatch.setattr(
+            "robots.rl.toolkit.primitive_owner", lambda _, g=has_gripper: _make_primitives(g)
+        )
+        host = _WorkerSessionHost(
+            environment="maniskill",
+            sam3_endpoint=None,
+            sam3_timeout_s=1.0,
+            assets_path=None,
+            libero_type=None,
+            gpu=None,
+        )
+        monkeypatch.setattr(host, "_build_env", lambda *a, **k: _FakeEnv())
+        opened = host.open({"task": {"task_name": "DrawSVG-v1", "seed": 0}, "include_jaw_mm": True})
+        assert ("jaw_mm" in opened["system_prompt"]) is has_gripper
+        host.close()
