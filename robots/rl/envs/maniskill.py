@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Any
 
 import numpy as np
-from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from robots.rl import geometry
@@ -32,16 +31,13 @@ from robots.rl.geometry import (
     world_from_depth,
 )
 from robots.rl.perception import RecordedPerception
-from robots.rl.toolkit import ActionBatch, DualArmBatch, MoveAction
+from robots.rl.toolkit import ActionBatch, DualArmBatch
 from robots.rl.units import CAMERAS
-from rpent.tools import ToolResult, tool
+from rpent.tools import ToolResult
 
 # Planner instructions for the scored ManiSkill tasks.
 TASK_DESCRIPTIONS = {
-    "DrawSVG-v1": "Trace the given SVG outline on the canvas with a red line.",
-    "DrawTriangle-v1": "Trace the triangular outline on the canvas with a red line.",
     "FMBAssembly1Easy-v1": "Fit the green bridge piece onto the red assembly board.",
-    "InsertFlower-v1": "Insert the flower into the vase.",
     "LiftPegUpright-v1": "Stand the peg upright on the table.",
     "PegInsertionSide-v1": "Insert the orange end of the peg into the hole in the box.",
     "PickCube-v1": "Pick up the red cube and hold it at the target position.",
@@ -54,32 +50,13 @@ TASK_DESCRIPTIONS = {
     "PullCube-v1": "Pull the cube into the target region.",
     "PullCubeTool-v1": "Use the L-shaped tool to pull the distant cube within reach.",
     "PushCube-v1": "Push the cube across the table into the target region.",
-    "PushT-v1": "Push the T-shaped block until it overlaps the matching target.",
     "RollBall-v1": "Roll the ball into the target region at the far end of the table.",
     "SO100GraspCube-v1": "Hold the cube off the table with the arm in its rest pose.",
     "StackCube-v1": "Stack the red cube on the green cube and leave it balanced there.",
     "StackPyramid-v1": "Build a pyramid with the red and green cubes side by side and the blue cube on top.",
     "TwoRobotPickCube-v1": "Use the two arms to bring the red cube to the target position.",
     "TwoRobotStackCube-v1": "Stack the blue cube on the green cube in the target region and release both cubes.",
-    "UnitreeG1PlaceAppleInBowl-v1": "Place the apple in the bowl and leave the right hand clear of the bowl.",
-    "UnitreeG1TransportBox-v1": "Carry the box to the other table and leave it resting there.",
 }
-
-
-class ToolTipBatch(ActionBatch):
-    @tool
-    def execute_actions(
-        self,
-        actions: Annotated[list[MoveAction], Field(min_length=1)],
-        observe: str = "none",
-    ) -> ToolResult:
-        """Execute 1..K move_to commands for the pen tip in order.
-
-        Args:
-            actions: Ordered target poses. Omitted components keep their measured values.
-            observe: Request none, all, or a declared camera after the batch.
-        """
-        return self._execute_actions(actions, observe=observe)
 
 
 def _unbatch(value):
@@ -244,6 +221,11 @@ class ManiSkillArm:
             raise UnsupportedRobotPolicy(
                 f"{episode.env_id}: {agent.uid} has no mapped arm for move_to"
             )
+        gripper_names = getattr(agent, "gripper_joint_names", ())
+        if not gripper_names:
+            raise UnsupportedRobotPolicy(
+                f"{episode.env_id}: {agent.uid} needs a gripper for set_gripper"
+            )
         modes = agent.supported_control_modes
         mode = next(
             (m for m in ("pd_ee_pose", "pd_joint_pos") if m in modes),
@@ -261,7 +243,6 @@ class ManiSkillArm:
             ).items()
         }
         self.joints = {j.name: j for j in self.robot.active_joints}
-        gripper_names = getattr(agent, "gripper_joint_names", ())
         self.arm_names = [n for n in arm_names if n not in gripper_names]
         self.mount = self.robot.root
         self.ee = getattr(self.arm, "ee_link", None)
@@ -272,19 +253,12 @@ class ManiSkillArm:
             self.arm_indices = np.asarray(self.arm.active_joint_indices)
             space = self.arm.single_action_space
             self.arm_bounds = (space.low, space.high)
-        self.pin = (
-            self.robot.create_pinocchio_model()
-            if self.arm_indices is not None or gripper_names
-            else None
-        )
+        self.pin = self.robot.create_pinocchio_model()
         self.arm_mask = np.array(
             [j.name in self.arm_names for j in self.robot.active_joints]
         )
         self.gripper = self.parts.get("gripper")
-        self.has_gripper = bool(gripper_names)
-        self.tool_rotation = np.eye(3)
-        if self.has_gripper:
-            self._calibrate_gripper(gripper_names)
+        self._calibrate_gripper(gripper_names)
         self.opening_target = self._opening()
         self.last = self._hold_command()
 
@@ -388,8 +362,6 @@ class ManiSkillArm:
         return round(float(gap) * 1000, 1)
 
     def _opening(self):
-        if not self.has_gripper:
-            return 0.0
         q = np.asarray(self.robot.get_qpos())[0, self.finger_index]
         travel = self.open_position - self.closed_position
         return float(np.clip((q - self.closed_position) / travel, 0, 1))
@@ -425,8 +397,7 @@ class ManiSkillArm:
             command[self.arm_slots] = np.asarray(self.arm.qpos)[0]
         else:
             command[self.arm_slots] = self._cartesian_input(transform(self.ee.pose))
-        if self.has_gripper:
-            self._command_gripper(command, self.opening_target)
+        self._command_gripper(command, self.opening_target)
         return command
 
     def _cartesian_input(self, world):
@@ -478,8 +449,7 @@ class ManiSkillArm:
             command[self.arm_slots] = self._cartesian_input(link_target)
         else:
             command[self.arm_slots] = self._joint_target(link_target)
-        if self.has_gripper:
-            self._command_gripper(command, self.opening_target)
+        self._command_gripper(command, self.opening_target)
         return command, distance, angle
 
     def _joint_target(self, link_target):
@@ -508,8 +478,7 @@ class ManiSkillArm:
             action[self.slices["gripper"]] = q
 
     def _step(self, action):
-        # G1's two arms share the same body target vector.
-        self.last[:] = action
+        self.last = action
         self.episode.step_controllers()
 
     def measure(self) -> Measurement:
@@ -625,130 +594,6 @@ class ManiSkillArm:
         )
 
 
-class ManiSkillJointArm(ManiSkillArm):
-    """Use selected channels of an absolute joint-position controller."""
-
-    def __init__(
-        self,
-        episode,
-        agent,
-        tcp,
-        mount,
-        targets,
-        channels,
-        arm,
-        fingers,
-        fingertips,
-        palm,
-    ):
-        self.episode = episode
-        self.agent = agent
-        self._config = episode._config
-        self.robot = agent.robot
-        self.ee, self.mount = tcp, mount
-        self.last = targets
-        joints = self.robot.active_joints_map
-        self.arm_slots = [channels[n] for n in arm]
-        self.arm_indices = [int(np.asarray(joints[n].active_index).item()) for n in arm]
-        self.arm_mask = np.isin(np.arange(self.robot.dof[0]), self.arm_indices)
-        self.pin = self.robot.create_pinocchio_model()
-        limits = np.asarray(self.robot.get_qlimits())[0]
-        self.arm_bounds = limits[self.arm_indices].T
-        self.has_gripper = True
-        self.finger_slots = [channels[n] for n in fingers]
-        self.finger_indices = [
-            int(np.asarray(joints[n].active_index).item()) for n in fingers
-        ]
-        limits = limits[self.finger_indices]
-        # Both robots use zero as their open pose. Flex toward the longer travel.
-        self.closed = (
-            0.7 * limits[np.arange(len(fingers)), np.abs(limits).argmax(axis=1)]
-        )
-        self.fingertips = [self.robot.links_map[name] for name in fingertips]
-        first, second = [transform(link.pose)[:3, 3] for link in self.fingertips]
-        wrist = transform(self.robot.links_map[palm].pose)[:3, 3]
-        tcp_rotation = self._tcp()[:3, :3].T
-        jaw = first - second
-        jaw /= np.linalg.norm(jaw)
-        approach = (first + second) / 2 - wrist
-        self.tool_rotation = grasp_axes(
-            tcp_rotation @ jaw, tcp_rotation @ (approach - jaw * (jaw @ approach))
-        )
-        self.opening_target = self._opening()
-
-    def _tcp(self):
-        return transform(self.ee.pose)
-
-    def _opening(self):
-        qpos = np.asarray(self.robot.get_qpos())[0, self.finger_indices]
-        return float(
-            np.clip(1 - qpos @ self.closed / (self.closed @ self.closed), 0, 1)
-        )
-
-    def _command_gripper(self, action, opening):
-        self.opening_target = opening
-        action[self.finger_slots] = (1 - opening) * self.closed
-
-
-def _joint_position_channels(agent):
-    """Measure initial hold targets in the native action order, including mimic hands."""
-    agent.set_control_mode("pd_joint_pos")
-    agent.controller.reset()
-    controller = agent.controller
-    targets = np.zeros(agent.single_action_space.shape, dtype=np.float32)
-    channels = {}
-    for name, part in controller.controllers.items():
-        start, end = controller.action_mapping[name]
-        if start == end:  # Passive joints have state, but no action channels.
-            continue
-        indices = getattr(part, "control_joint_indices", range(len(part.joints)))
-        targets[start:end] = np.asarray(part.qpos)[0, indices]
-        channels.update(
-            (part.joints[int(j)].name, start + i) for i, j in enumerate(indices)
-        )
-    return targets, channels
-
-
-def g1_arms(episode, agent):
-    targets, channels = _joint_position_channels(agent)
-    arms = {}
-    for side in ("left", "right"):
-        arm = [
-            name
-            for name in channels
-            if name.startswith((f"{side}_shoulder", f"{side}_elbow"))
-        ]
-        arms[side] = ManiSkillJointArm(
-            episode,
-            agent,
-            getattr(agent, f"{side}_tcp"),
-            agent.robot.active_joints_map[arm[0]].child_link,
-            targets,
-            channels,
-            arm,
-            getattr(agent, f"{side}_finger_joints"),
-            (f"{side}_two_link", f"{side}_four_link"),
-            f"{side}_palm_link",
-        )
-    return arms
-
-
-def floating_hand(episode, agent):
-    targets, channels = _joint_position_channels(agent)
-    return ManiSkillJointArm(
-        episode,
-        agent,
-        agent.robot.links_map[agent.ee_link_name],
-        agent.robot.root,
-        targets,
-        channels,
-        agent.root_joint_names,
-        [n for n in channels if n not in agent.root_joint_names],
-        ("thumb_tip", "index_tip"),
-        "base",
-    )
-
-
 class ManiSkillRLPrimitives(RecordedPerception):
     """Drive the native arm through its pose controller."""
 
@@ -768,11 +613,8 @@ class ManiSkillRLPrimitives(RecordedPerception):
             cameras = CAMERAS["maniskill"]
             return ActionBatch(toolkit).execute_actions, (cameras,) * 3
         capabilities = perception.tool_capabilities
-        if not capabilities["gripper"]:
-            batch = ToolTipBatch(toolkit).execute_actions
-        else:
-            batch_type = DualArmBatch if capabilities["dual_arm"] else ActionBatch
-            batch = batch_type(toolkit).execute_actions
+        batch_type = DualArmBatch if capabilities["dual_arm"] else ActionBatch
+        batch = batch_type(toolkit).execute_actions
         rgb = capabilities["rgb_cameras"]
         return batch, (
             rgb,
@@ -801,7 +643,6 @@ class ManiSkillRLPrimitives(RecordedPerception):
         native = self.env.scene.unwrapped
         group = getattr(native.agent, "agents_dict", None)
         self.agent_keys = None
-        self._mount_forward_axis = 0
         if group is not None:
             agents = {
                 side: getattr(native, f"{side}_agent", None)
@@ -818,27 +659,15 @@ class ManiSkillRLPrimitives(RecordedPerception):
                 side: next(key for key, member in group.items() if member is agent)
                 for side, agent in agents.items()
             }
-        elif native.agent.uid in {
-            "unitree_g1_simplified_upper_body",
-            "unitree_g1_simplified_upper_body_with_head_camera",
-        }:
-            self.arms = g1_arms(self, native.agent)
-        elif native.agent.uid == "floating_ability_hand_right":
-            self.arms = {"arm": floating_hand(self, native.agent)}
-            # The floating hand's fixed root has its +X axis pointing down.
-            self._mount_forward_axis = 2
         else:
             self.arms = {"arm": ManiSkillArm(self, native.agent)}
         self.dual_arm = len(self.arms) == 2
-        self.has_gripper = bool(self.arms) and all(
-            arm.has_gripper for arm in self.arms.values()
-        )
         self.tool_capabilities = {
             "rgb_cameras": list(self.cameras),
             "depth_cameras": list(self.depth_cameras),
             "segment": bool(self.cameras) and self._sam3 is not None,
             "dual_arm": self.dual_arm,
-            "gripper": self.has_gripper,
+            "gripper": True,
         }
         table = getattr(getattr(native, "table_scene", None), "table", None)
         mesh = table.get_first_collision_mesh() if table is not None else None
@@ -875,22 +704,22 @@ class ManiSkillRLPrimitives(RecordedPerception):
         return bool(success)
 
     def jaw_mm(self):
-        if not self.has_gripper:
-            return None
         widths = {side: arm.jaw_mm() for side, arm in self.arms.items()}
         return widths if self.dual_arm else widths["arm"]
 
     def robot_state(self) -> dict:
-        states = {}
-        for name, arm in self.arms.items():
-            measured = arm.measure().state()
-            if not arm.has_gripper:
-                measured.pop("opening")
-            states[name] = measured
-        if self.dual_arm:
-            return {**states, "env_steps": self.env_steps}
-        state = {**states["arm"], "env_steps": self.env_steps}
-        goal = self._obs.get("extra", {}).get("goal_pos")
+        states = {name: arm.measure().state() for name, arm in self.arms.items()}
+        state = states if self.dual_arm else states["arm"]
+        state["env_steps"] = self.env_steps
+        native = self.env.scene.unwrapped
+        if "extra" not in self._obs:
+            # Read in visual observation mode, after the unrecorded control step.
+            self._obs["extra"] = _unbatch(native._get_obs_extra(self._info))
+        goal = self._obs["extra"].get("goal_pos")
+        if goal is None:
+            site = getattr(native, "goal_site", None)
+            if site is not None and site in getattr(native, "_hidden_objects", ()):
+                goal = _unbatch(site.pose.p)
         if goal is not None:
             state["goal"] = {
                 "xyz": self.coordinates.points(np.asarray(goal)).round(4).tolist()
@@ -909,14 +738,10 @@ class ManiSkillRLPrimitives(RecordedPerception):
             mount = transform(self.arms["arm"].mount.pose)
             calibration = {
                 "base_xyz": mount[:3, 3],
-                "base_rotation": np.roll(
-                    mount[:3, :3], -self._mount_forward_axis, axis=1
-                ),
+                "base_rotation": mount[:3, :3],
                 f"{self.surface_kind}_top_xyz": self.surface,
             }
-        calibration["tcp"] = (
-            "native_grasp_tcp" if self.has_gripper else "native_tool_tip"
-        )
+        calibration["tcp"] = "native_grasp_tcp"
         coords = Coordinates.from_control({"coordinate_calibration": calibration})
         self.coordinates = (
             coords.after(self.coordinates) if hasattr(self, "coordinates") else coords
@@ -948,14 +773,11 @@ class ManiSkillRLPrimitives(RecordedPerception):
             obs, _, terminated, truncated, self._info = self.env.scene.step(action)
         finally:
             native._obs_mode = mode
-        if not self.record_artifacts:
-            # State-only steps may expose goals that the visual observation omits.
-            obs = {"extra": native._get_obs_extra(self._info)}
         self.terminated, self.truncated = (
             bool(terminated),
             bool(truncated) and not bool(terminated),
         )
-        self._obs = _unbatch(obs)
+        self._obs = _unbatch(obs) if self.record_artifacts else {}
         self.env_steps += 1
 
         if self.record_artifacts and self.cameras:

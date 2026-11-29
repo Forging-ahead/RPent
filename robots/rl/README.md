@@ -128,7 +128,7 @@ python -m robots.rl.server serve --env maniskill --workers 1 --gpus 0 \
   --port 28567 --sam3-endpoint http://127.0.0.1:28510
 ```
 
-The [ManiSkill adapter](envs/maniskill.py) defines the 25 supported RGB-D tasks.
+The [ManiSkill adapter](envs/maniskill.py) supports 19 RGB-D tasks for single-arm and dual-arm robots with grippers.
 
 #### RoboLab DROID
 

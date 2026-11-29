@@ -40,11 +40,6 @@ from robots.rl.toolkit import episode_tools
             {"action": "move_lift", "delta_cm": 2},
         ),
         (
-            "pen",
-            {"action": "move_to", "xyz": [2, 4, 8]},
-            {"action": "set_gripper", "opening": 0},
-        ),
-        (
             "dual",
             {"action": "set_gripper", "arm": "left", "opening": 0},
             {"action": "set_gripper", "opening": 0},
@@ -57,7 +52,7 @@ def test_schema_follows_active_robot(profile, allowed, rejected):
         "rgb_cameras": ("base", "wrist"),
         "depth_cameras": ("base",),
         "segment": False,
-        "gripper": profile != "pen",
+        "gripper": True,
         "dual_arm": profile == "dual",
     }
     tools = {t.name: t for t in episode_tools(None, "maniskill", perception=perception)}
@@ -162,8 +157,16 @@ def test_native_worker_seed_camera_and_timeout(tmp_path, monkeypatch):
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a native GPU renderer",
 )
-@pytest.mark.parametrize("task", ["DrawSVG-v1", "DrawTriangle-v1", "PickCube-v1"])
-def test_unrecorded_action_respects_visual_goal_visibility(task, tmp_path):
+@pytest.mark.parametrize(
+    ("task", "has_goal"),
+    [
+        ("PickCube-v1", True),
+        ("TwoRobotPickCube-v1", True),
+        ("StackCube-v1", False),
+        ("TwoRobotStackCube-v1", False),
+    ],
+)
+def test_unrecorded_action_respects_visual_goal_visibility(task, has_goal, tmp_path):
     host = _WorkerSessionHost("maniskill", None, 120, None, None, 0)
     try:
         opened = host.open(
@@ -174,17 +177,19 @@ def test_unrecorded_action_respects_visual_goal_visibility(task, tmp_path):
             }
         )
         initial = json.loads(opened["initial_observation"])["state"]
-        x, y, z = initial["pose"]["xyz"]
+        prim = host._toolkit._primitives
+        arm = {"arm": "left"} if prim.dual_arm else {}
+        x, y, z = (initial["left"] if prim.dual_arm else initial)["pose"]["xyz"]
+        move = {"action": "move_to", **arm, "xyz": [x, y, z + 1]}
         result = host.execute(
-            {
-                "name": "execute_actions",
-                "arguments": {"actions": [{"action": "move_to", "xyz": [x, y, z + 1]}]},
-            }
+            {"name": "execute_actions", "arguments": {"actions": [move]}}
         )
         receipt = json.loads(result["text"])
         assert receipt["results"][0]["env_steps"] > 0
-        if task == "PickCube-v1":
-            assert len(initial["goal"]["xyz"]) == 3
+        if has_goal:
+            site = prim.env.scene.unwrapped.goal_site
+            expected_cm = 100 * prim.coordinates.points(site.pose.p[0])
+            assert initial["goal"]["xyz"] == pytest.approx(expected_cm, abs=0.01)
             assert receipt["final_state"]["goal"] == initial["goal"]
         else:
             assert "goal" not in initial
@@ -318,17 +323,11 @@ def test_physx_back_projection_and_grasp_axes(monkeypatch):
         ("TwoRobotPickCube-v1", 80.0),
         ("PickCubeSO100-v1", 77.5),
         ("PickCubeWidowXAI-v1", 52.1),
-        ("UnitreeG1TransportBox-v1", 109.4),
-        ("UnitreeG1PlaceAppleInBowl-v1", 109.4),
         ("SO100GraspCube-v1", 77.0),
-        ("InsertFlower-v1", 61.6),
-        ("DrawTriangle-v1", None),
-        ("DrawSVG-v1", None),
     ],
 )
 def test_native_tool_axes(task, reset_gap_mm):
     import numpy as np
-    from scipy.spatial.transform import Rotation
 
     from robots.rl.envs.maniskill import LocalManiSkillEnv, transform
     from robots.rl.toolkit import RLToolkit
@@ -343,9 +342,7 @@ def test_native_tool_axes(task, reset_gap_mm):
         prim = toolkit._primitives
         state = toolkit._robot_state()
         gap = prim.jaw_mm()
-        if reset_gap_mm is None:
-            assert gap is None and "jaw_mm" not in state
-        elif prim.dual_arm:
+        if prim.dual_arm:
             assert set(gap) == {"left", "right"}
             for side, width in gap.items():
                 assert state[side]["jaw_mm"] == width
@@ -356,54 +353,23 @@ def test_native_tool_axes(task, reset_gap_mm):
             rgb, points, _ = prim.capture("base_camera")
             assert rgb.shape == points.shape == (1024, 1024, 3)
             assert np.isfinite(points).all(axis=-1).mean() > 0.1
-        if task == "InsertFlower-v1":
-            workspace = (
-                transform(env.scene.unwrapped.flower.pose)[:2, 3]
-                - prim.coordinates.origin[:2]
-            )
-            assert prim.coordinates.rotation[:2, 0] @ workspace > 0
-        if task.startswith("Draw"):
-            assert prim._display_shape((768, 1024)) == (384, 512)
-            assert prim._obs["sensor_data"]["base_camera"]["rgb"].shape[:2] == (
-                768,
-                1024,
-            )
-            prim.display_size = 2048
-            assert prim._display_shape((768, 1024)) == (768, 1024)
-        for side, arm in prim.arms.items():
-            if hasattr(arm, "open_position"):
-                # The SO100 has a hinged finger. Compare the calibrated open jaws.
-                qpos = arm.robot.get_qpos().clone()
-                qpos[0, arm.finger_index] = float(arm.open_position)
-                for name, relation in (
-                    getattr(getattr(arm.gripper, "config", None), "mimic", {}) or {}
-                ).items():
-                    index = int(np.asarray(arm.joints[name].active_index).item())
-                    qpos[0, index] = float(
-                        arm.open_position * relation.get("multiplier", 1)
-                        + relation.get("offset", 0)
-                    )
-                arm.robot.set_qpos(qpos)
+        for arm in prim.arms.values():
+            # The SO100 has a hinged finger. Compare the calibrated open jaws.
+            qpos = arm.robot.get_qpos().clone()
+            qpos[0, arm.finger_index] = float(arm.open_position)
+            for name, relation in (
+                getattr(getattr(arm.gripper, "config", None), "mimic", {}) or {}
+            ).items():
+                index = int(np.asarray(arm.joints[name].active_index).item())
+                qpos[0, index] = float(
+                    arm.open_position * relation.get("multiplier", 1)
+                    + relation.get("offset", 0)
+                )
+            arm.robot.set_qpos(qpos)
             axes = arm._tcp()[:3, :3] @ arm.tool_rotation
             np.testing.assert_allclose(axes.T @ axes, np.eye(3), atol=1e-5)
-            if not arm.has_gripper:
-                shaft = (
-                    transform(arm.ee.pose)[:3, 3]
-                    - transform(arm.robot.links_map["panda_hand"].pose)[:3, 3]
-                )
-                shaft = axes.T @ (shaft / np.linalg.norm(shaft))
-                np.testing.assert_allclose(
-                    Rotation.from_euler("xyz", [np.pi, 0, 0.7]).apply(shaft),
-                    [0, 0, -1],
-                    atol=1e-5,
-                )
-                continue
             first, second = [transform(tip.pose)[:3, 3] for tip in arm.fingertips]
-            if hasattr(arm, "joints"):
-                wrist = arm.joints[arm.arm_names[-1]].child_link
-            else:
-                palm = "base" if side == "arm" else f"{side}_palm_link"
-                wrist = arm.robot.links_map[palm]
+            wrist = arm.joints[arm.arm_names[-1]].child_link
             closing = first - second
             approach = (first + second) / 2 - transform(wrist.pose)[:3, 3]
             assert abs(axes[:, 0] @ closing) / np.linalg.norm(closing) > 0.99
