@@ -261,11 +261,9 @@ class RecordedPerception:
         }
 
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        if self.display_size is None or max(native_shape) <= self.display_size:
+        if self.display_size is None:
             return native_shape
-        height, width = native_shape
-        scale = self.display_size / max(native_shape)
-        return max(1, round(height * scale)), max(1, round(width * scale))
+        return self.display_size, self.display_size
 
     def _query_view(
         self, camera: str | None, step: int | None

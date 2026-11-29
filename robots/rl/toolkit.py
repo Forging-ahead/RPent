@@ -359,7 +359,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         )
     limit = variables.get("max_actions_per_call", 3)
     action_lines = [
-        f'Action interface: execute_actions takes one to {limit} physical items in order, including single-item lists, plus an optional observe parameter ("none", "all", or one declared camera name; default "none").',
+        f"Action interface: execute_actions takes one to {limit} physical items in order, including single-item lists, plus an optional observe parameter (\"none\", \"all\", or one declared camera name; default \"none\").",
         "Read each measured result and final_state. A partial result, error or terminal stops the remaining items.",
         "The coordinates block is provided at episode start and whenever frame_version changes.",
     ]
@@ -560,10 +560,7 @@ class RLToolkit(Toolkit):
                 if isinstance(jaw, Mapping):
                     for arm, value in jaw.items():
                         if isinstance(state.get(arm), Mapping):
-                            state[arm] = {
-                                **state[arm],
-                                "jaw_mm": round(float(value), 1),
-                            }
+                            state[arm] = {**state[arm], "jaw_mm": round(float(value), 1)}
                 elif jaw is not None:
                     state["jaw_mm"] = round(float(jaw), 1)
                     state.pop("finger_gap_m", None)

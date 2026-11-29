@@ -158,6 +158,42 @@ def test_native_worker_seed_camera_and_timeout(tmp_path):
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a native GPU renderer",
 )
+@pytest.mark.parametrize("task", ["PickCubeSO100-v1", "SO100GraspCube-v1"])
+def test_so100_jaw_clearance_in_action_receipts(task):
+    from robots.rl.envs.maniskill import LocalManiSkillEnv
+    from robots.rl.toolkit import RLToolkit
+
+    env = LocalManiSkillEnv(task, 0, render_device=0)
+    try:
+        toolkit = RLToolkit(
+            environment="maniskill",
+            runtime_kwargs={"env": env, "max_episode_steps": 50, "sam3_client": None},
+            include_jaw_mm=True,
+        )
+        # Distances between the URDF's inner pad faces at +1.1, 0 and -1.1 rad.
+        # The action controller settles slightly short of its target.
+        for opening, pad_mm in ((1.0, 134.0), (0.5, 78.8), (0.0, 0.0)):
+            receipt = toolkit.execute_tool(
+                "execute_actions",
+                {"actions": [{"action": "set_gripper", "opening": opening}]},
+            ).data
+            assert receipt["results"][0]["status"] == "reached"
+            assert receipt["final_state"]["opening"] == pytest.approx(opening, abs=0.01)
+            assert receipt["final_state"]["jaw_mm"] == pytest.approx(pad_mm, abs=1.5)
+
+        arm = toolkit._primitives.arms["arm"]
+        qpos = arm.robot.get_qpos().clone()
+        qpos[0, arm.finger_index] = float(arm.closed_position)
+        arm.robot.set_qpos(qpos)
+        assert toolkit._robot_state()["jaw_mm"] == pytest.approx(0, abs=0.2)
+    finally:
+        env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RPENT_TEST_MANISKILL") != "1",
+    reason="requires a native GPU renderer",
+)
 def test_physx_back_projection_and_grasp_axes():
     import numpy as np
 

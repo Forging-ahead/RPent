@@ -135,6 +135,20 @@ def _index(link):
     return int(np.asarray(link.index).item())
 
 
+def _so100_pad_edge(mesh, tip_in_jaw):
+    """Slice the fingertip's inner contact face in the SO100 hinge plane."""
+    from trimesh.intersections import mesh_plane
+    from trimesh.proximity import closest_point_naive
+
+    # Both URDF tip markers sit just inside their distal pad faces.
+    _, _, (face,) = closest_point_naive(mesh, tip_in_jaw[None])
+    pad = next(facet for facet in mesh.facets if face in facet)
+    hinge_axis = [0, 0, 1]  # SO100's gripper joint in each jaw's local frame
+    edge = mesh_plane(mesh, hinge_axis, tip_in_jaw, local_faces=pad).reshape(-1, 3)
+    along = edge @ np.cross(mesh.face_normals[face], hinge_axis)
+    return edge[[along.argmin(), along.argmax()]]
+
+
 def _normalize_target(controller, target):
     space = controller._original_single_action_space
     return 2 * (target - space.low) / (space.high - space.low) - 1
@@ -308,7 +322,7 @@ class ManiSkillArm:
         self.tool_rotation = grasp_axes(jaw, approach)
 
     def jaw_mm(self):
-        """Project opposing fingertip collision surfaces onto the closing axis."""
+        """Measure inner clearance between the opposing fingertip collision pads."""
         from mani_skill.utils.geometry.trimesh_utils import get_component_mesh
 
         if not hasattr(self, "_pad_meshes"):
@@ -319,11 +333,25 @@ class ManiSkillArm:
                 while mesh is None:
                     link = link.joint.parent_link
                     mesh = get_component_mesh(link._objs[0], to_world_frame=False)
-                self._pad_meshes.append((link, mesh.vertices))
+                vertices = mesh.vertices
+                if self.agent.uid == "so100":
+                    marker = transform(link.pose.inv() * tip.pose)[:3, 3]
+                    vertices = _so100_pad_edge(mesh, marker)
+                self._pad_meshes.append((link, vertices))
         points = []
         for link, vertices in self._pad_meshes:
             pose = transform(link.pose)
             points.append(vertices @ pose[:3, :3].T + pose[:3, 3])
+        if self.agent.uid == "so100":
+            from scipy.optimize import lsq_linear
+
+            # The pads rotate about a common hinge. Their physical gap is the
+            # shortest distance between the two finite edges in its mid-plane.
+            (a, b), (c, d) = points
+            fit = lsq_linear(
+                np.column_stack((b - a, c - d)), c - a, bounds=(0, 1), method="bvls"
+            )
+            return round(float(np.linalg.norm(fit.fun)) * 1000, 1)
         axis = self._tcp()[:3, :3] @ self.tool_rotation[:, 0]
         first, second = (v @ axis for v in points)
         gap = max(first.min() - second.max(), second.min() - first.max(), 0.0)
@@ -368,7 +396,7 @@ class ManiSkillArm:
         else:
             command[self.arm_slots] = self._cartesian_input(transform(self.ee.pose))
         if self.has_gripper:
-            self._command_gripper(command, self.opening_target, 0, True)
+            self._command_gripper(command, self.opening_target)
         return command
 
     def _cartesian_input(self, world):
@@ -422,7 +450,7 @@ class ManiSkillArm:
         else:
             command[self.arm_slots] = self._joint_target(link_target)
         if self.has_gripper:
-            self._command_gripper(command, self.opening_target, 0, True)
+            self._command_gripper(command, self.opening_target)
         return command, distance, angle
 
     def _joint_target(self, link_target):
@@ -438,7 +466,7 @@ class ManiSkillArm:
         )
         return np.clip(solution[self.arm_indices], *self.arm_bounds)
 
-    def _command_gripper(self, action, opening, error, within):
+    def _command_gripper(self, action, opening):
         self.opening_target = opening
         q = self.closed_position + opening * (self.open_position - self.closed_position)
         if self.gripper is None:
@@ -463,30 +491,12 @@ class ManiSkillArm:
             native.opening,
         )
 
-    @tool(
-        json_schema_extra={
-            "additionalProperties": False,
-            "anyOf": [
-                {"required": ["xyz"], "properties": {"xyz": {"type": "array"}}},
-                {
-                    "required": ["orientation_rpy"],
-                    "properties": {"orientation_rpy": {"type": "array"}},
-                },
-            ],
-        }
-    )
     def move_to(
         self,
-        xyz: Annotated[list[float], Field(min_length=3, max_length=3)] | None = None,
-        orientation_rpy: Annotated[list[float], Field(min_length=3, max_length=3)]
-        | None = None,
+        xyz: list[float] | None = None,
+        orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
-        """Servo the grip_site toward an absolute world pose, without collision avoidance. Supply xyz, orientation_rpy, or both; an omitted part keeps its measured value at the start of this action. The gripper keeps its previous opening target. Returns reached only within 4mm and 0.02rad; partial means the target was not reached and reports a reason. Use the returned measured pose, never assume the command succeeded. Example: {"xyz":[0.1,0,0.3],"orientation_rpy":[3.14159265,0,0]}.
-
-        Args:
-            xyz: Absolute grip-site position [x,y,z] in world metres; three finite numbers.
-            orientation_rpy: Absolute grip-site [roll,pitch,yaw] in radians, fixed world-axis XYZ: R=Rz(yaw)@Ry(pitch)@Rx(roll). [pi,0,yaw] points the approach axis down. Omit to keep the complete measured rotation.
-        """
+        """Servo the native TCP, keeping omitted components at their measured values."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         if xyz is None and orientation_rpy is None:
@@ -544,15 +554,8 @@ class ManiSkillArm:
             }
         )
 
-    @tool
-    def set_gripper(
-        self, opening: Annotated[float, Field(ge=0.0, le=1.0)]
-    ) -> ToolResult:
-        """Drive the gripper to a normalized opening while holding the end-effector pose. Closing on an object stops early and reports the measured opening; contact does not imply a stable grasp. The target stays in effect during later moves. Returns reached/partial/error, measured pose/opening, residual opening error and environment steps. Example: {"opening":1}.
-
-        Args:
-            opening: Target opening from 0 (closed) to 1 (fully open).
-        """
+    def set_gripper(self, opening: float) -> ToolResult:
+        """Change the jaw opening while holding the measured TCP pose."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         config = self._config
@@ -581,7 +584,7 @@ class ManiSkillArm:
             if reason is not None:
                 break
             action, _, _ = self._pose_action(current, hold_xyz, hold.rotation)
-            self._command_gripper(action, opening, error, within)
+            self._command_gripper(action, opening)
             self._step(action)
         return ToolResult(
             data={
@@ -610,6 +613,7 @@ class ManiSkillJointArm(ManiSkillArm):
         palm,
     ):
         self.episode = episode
+        self.agent = agent
         self._config = episode._config
         self.robot = agent.robot
         self.ee, self.mount = tcp, mount
@@ -652,7 +656,7 @@ class ManiSkillJointArm(ManiSkillArm):
             np.clip(1 - qpos @ self.closed / (self.closed @ self.closed), 0, 1)
         )
 
-    def _command_gripper(self, action, opening, error, within):
+    def _command_gripper(self, action, opening):
         self.opening_target = opening
         action[self.finger_slots] = (1 - opening) * self.closed
 
@@ -721,6 +725,13 @@ class ManiSkillRLPrimitives(RecordedPerception):
 
     defer_unrecorded_capture = True
 
+    def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
+        if self.display_size is None or max(native_shape) <= self.display_size:
+            return native_shape
+        height, width = native_shape
+        scale = self.display_size / max(native_shape)
+        return max(1, round(height * scale)), max(1, round(width * scale))
+
     @staticmethod
     def tool_profile(toolkit, perception):
         """Select the shared action batch and cameras supported by this robot."""
@@ -757,7 +768,6 @@ class ManiSkillRLPrimitives(RecordedPerception):
             for name in self.cameras
             if {"intrinsic_cv", "extrinsic_cv"} <= params.get(name, {}).keys()
         )
-        self.env_steps = 0
         self.terminated = self.truncated = False
         native = self.env.scene.unwrapped
         group = getattr(native.agent, "agents_dict", None)
