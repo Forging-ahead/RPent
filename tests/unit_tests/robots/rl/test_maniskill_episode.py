@@ -162,6 +162,41 @@ def test_native_worker_seed_camera_and_timeout(tmp_path, monkeypatch):
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a native GPU renderer",
 )
+@pytest.mark.parametrize("task", ["DrawSVG-v1", "DrawTriangle-v1", "PickCube-v1"])
+def test_unrecorded_action_respects_visual_goal_visibility(task, tmp_path):
+    host = _WorkerSessionHost("maniskill", None, 120, None, None, 0)
+    try:
+        opened = host.open(
+            {
+                "task": {"task_name": task, "seed": 0},
+                "record_artifacts": False,
+                "output_dir": str(tmp_path),
+            }
+        )
+        initial = json.loads(opened["initial_observation"])["state"]
+        x, y, z = initial["pose"]["xyz"]
+        result = host.execute(
+            {
+                "name": "execute_actions",
+                "arguments": {"actions": [{"action": "move_to", "xyz": [x, y, z + 1]}]},
+            }
+        )
+        receipt = json.loads(result["text"])
+        assert receipt["results"][0]["env_steps"] > 0
+        if task == "PickCube-v1":
+            assert len(initial["goal"]["xyz"]) == 3
+            assert receipt["final_state"]["goal"] == initial["goal"]
+        else:
+            assert "goal" not in initial
+            assert "goal" not in receipt["final_state"]
+    finally:
+        host.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RPENT_TEST_MANISKILL") != "1",
+    reason="requires a native GPU renderer",
+)
 @pytest.mark.parametrize("task", ["PickCubeSO100-v1", "SO100GraspCube-v1"])
 def test_so100_jaw_clearance_in_action_receipts(task):
     from robots.rl.envs.maniskill import LocalManiSkillEnv

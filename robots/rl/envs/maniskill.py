@@ -948,6 +948,9 @@ class ManiSkillRLPrimitives(RecordedPerception):
             obs, _, terminated, truncated, self._info = self.env.scene.step(action)
         finally:
             native._obs_mode = mode
+        if not self.record_artifacts:
+            # State-only steps may expose goals that the visual observation omits.
+            obs = {"extra": native._get_obs_extra(self._info)}
         self.terminated, self.truncated = (
             bool(terminated),
             bool(truncated) and not bool(terminated),
