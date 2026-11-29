@@ -36,137 +36,33 @@ from robots.rl.toolkit import ActionBatch, DualArmBatch, MoveAction
 from robots.rl.units import CAMERAS
 from rpent.tools import ToolResult, tool
 
-# Task Description sections from ManiSkill v3.0.0b22 (Apache-2.0).
-# InsertFlower-v1 has no upstream description and uses the project instruction.
+# Planner instructions for the scored ManiSkill tasks.
 TASK_DESCRIPTIONS = {
-    "DrawSVG-v1": (
-        "Instantiates a table with a white canvas on it and a svg path specified "
-        "with an outline. A robot with a stick is to draw the triangle with a red "
-        "line."
-    ),
-    "DrawTriangle-v1": (
-        "Instantiates a table with a white canvas on it and a goal triangle with "
-        "an outline. A robot with a stick is to draw the triangle with a red line."
-    ),
-    "FMBAssembly1Easy-v1": (
-        "This task is a simulation version of one of the Multi-Object Multi-Stage "
-        "Manipulation Tasks (Assembly1) from [Functional Manipulation Benchmark "
-        "(Luo et. "
-        "al)](https://functional-manipulation-benchmark.github.io/index.html).\n"
-        "The goal here is to assemble parts together with the help of a "
-        "reorientation fixture onto a red board."
-    ),
+    "DrawSVG-v1": "Trace the given SVG outline on the canvas with a red line.",
+    "DrawTriangle-v1": "Trace the triangular outline on the canvas with a red line.",
+    "FMBAssembly1Easy-v1": "Fit the green bridge piece onto the red assembly board.",
     "InsertFlower-v1": "Insert the flower into the vase.",
-    "LiftPegUpright-v1": (
-        "A simple task where the objective is to move a peg laying on the table to "
-        "any upright position on the table"
-    ),
-    "PegInsertionSide-v1": (
-        "Pick up a orange-white peg and insert the orange end into the box with a "
-        "hole in it."
-    ),
-    "PickCube-v1": (
-        "A simple task where the objective is to grasp a red cube with the Panda "
-        "robot and move it to a target goal position. This is also the *baseline* "
-        "task to test whether a robot with manipulation\n"
-        "capabilities can be simulated and trained properly. Hence there is extra "
-        "code for some robots to set them up properly in this environment as well "
-        "as the table scene builder."
-    ),
-    "PickCubeSO100-v1": (
-        "A simple task where the objective is to grasp a red cube with the SO100 "
-        "robot and move it to a target goal position. This is also the *baseline* "
-        "task to test whether a robot with manipulation\n"
-        "capabilities can be simulated and trained properly. Hence there is extra "
-        "code for some robots to set them up properly in this environment as well "
-        "as the table scene builder."
-    ),
-    "PickCubeWidowXAI-v1": (
-        "A simple task where the objective is to grasp a red cube with the "
-        "WidowXAI robot and move it to a target goal position. This is also the "
-        "*baseline* task to test whether a robot with manipulation\n"
-        "capabilities can be simulated and trained properly. Hence there is extra "
-        "code for some robots to set them up properly in this environment as well "
-        "as the table scene builder."
-    ),
-    "PickSingleYCB-v1": (
-        "Pick up a random object sampled from the [YCB "
-        "dataset](https://www.ycbbenchmarks.com/) and move it to a random goal "
-        "position"
-    ),
-    "PlaceSphere-v1": "Place the sphere into the shallow bin.",
-    "PlugCharger-v1": (
-        "The robot must pick up one of the misplaced shapes on the board/kit and "
-        "insert it into the correct empty slot."
-    ),
-    "PokeCube-v1": (
-        "A simple task where the objective is to poke a red cube with a peg and "
-        "push it to a target goal position."
-    ),
-    "PullCube-v1": (
-        "A simple task where the objective is to pull a cube onto a target."
-    ),
-    "PullCubeTool-v1": (
-        "Given an L-shaped tool that is within the reach of the robot, leverage "
-        "the\n"
-        "tool to pull a cube that is out of it's reach"
-    ),
-    "PushCube-v1": (
-        "A simple task where the objective is to push and move a cube to a goal "
-        "region in front of it"
-    ),
-    "PushT-v1": (
-        "A simulated version of the real-world push-T task from Diffusion Policy: "
-        "https://diffusion-policy.cs.columbia.edu/\n"
-        "\n"
-        "In this task, the robot needs to:\n"
-        "1. Precisely push the T-shaped block into the target region, and\n"
-        "2. Move the end-effector to the end-zone which terminates the episode. [2 "
-        "Not required for PushT-easy-v1]"
-    ),
-    "RollBall-v1": (
-        "A simple task where the objective is to push and roll a ball to a goal "
-        "region at the other end of the table"
-    ),
-    "SO100GraspCube-v1": (
-        "A simple task where the objective is to grasp a cube with the SO100 arm "
-        "and bring it up to a target rest pose."
-    ),
-    "StackCube-v1": (
-        "The goal is to pick up a red cube and stack it on top of a green cube and "
-        "let go of the cube without it falling"
-    ),
-    "StackPyramid-v1": (
-        "- The goal is to pick up a red cube, place it next to the green cube, and "
-        "stack the blue cube on top of the red and green cube without it falling "
-        "off."
-    ),
-    "TwoRobotPickCube-v1": (
-        "The goal is to pick up a red cube and lift it to a goal location. There "
-        "are two robots in this task and the\n"
-        "goal location is out of reach of the left robot while the cube is out of "
-        "reach of the right robot, thus the two robots must work together\n"
-        "to move the cube to the goal."
-    ),
-    "TwoRobotStackCube-v1": (
-        "A collaborative task where two robot arms need to work together to stack "
-        "two cubes. One robot must pick up the green cube and place it on the "
-        "target region, while the other robot picks up the blue cube and stacks it "
-        "on top of the green cube.\n"
-        "\n"
-        "The cubes are initially positioned such that each robot can only reach "
-        "one cube - the green cube is near the right robot and the blue cube is "
-        "near the left robot. This requires coordination between the robots to "
-        "complete the stacking task."
-    ),
-    "UnitreeG1PlaceAppleInBowl-v1": (
-        "Control the humanoid unitree G1 robot to grab an apple with its right arm "
-        "and place it in a bowl to the side"
-    ),
-    "UnitreeG1TransportBox-v1": (
-        "A G1 humanoid robot must find a box on a table and transport it to the "
-        "other table and place it there."
-    ),
+    "LiftPegUpright-v1": "Stand the peg upright on the table.",
+    "PegInsertionSide-v1": "Insert the orange end of the peg into the hole in the box.",
+    "PickCube-v1": "Pick up the red cube and hold it at the target position.",
+    "PickCubeSO100-v1": "Pick up the red cube and hold it at the target position.",
+    "PickCubeWidowXAI-v1": "Pick up the red cube and hold it at the target position.",
+    "PickSingleYCB-v1": "Pick up the object and hold it at the target position.",
+    "PlaceSphere-v1": "Leave the sphere resting in the center of the shallow bin.",
+    "PlugCharger-v1": "Plug the charger into the socket.",
+    "PokeCube-v1": "Use the peg to push the red cube into the target region.",
+    "PullCube-v1": "Pull the cube into the target region.",
+    "PullCubeTool-v1": "Use the L-shaped tool to pull the distant cube within reach.",
+    "PushCube-v1": "Push the cube across the table into the target region.",
+    "PushT-v1": "Push the T-shaped block until it overlaps the matching target.",
+    "RollBall-v1": "Roll the ball into the target region at the far end of the table.",
+    "SO100GraspCube-v1": "Hold the cube off the table with the arm in its rest pose.",
+    "StackCube-v1": "Stack the red cube on the green cube and leave it balanced there.",
+    "StackPyramid-v1": "Build a pyramid with the red and green cubes side by side and the blue cube on top.",
+    "TwoRobotPickCube-v1": "Use the two arms to bring the red cube to the target position.",
+    "TwoRobotStackCube-v1": "Stack the blue cube on the green cube in the target region and release both cubes.",
+    "UnitreeG1PlaceAppleInBowl-v1": "Place the apple in the bowl and leave the right hand clear of the bowl.",
+    "UnitreeG1TransportBox-v1": "Carry the box to the other table and leave it resting there.",
 }
 
 
@@ -212,7 +108,9 @@ class LocalManiSkillEnv:
         horizon = gym.spec(self.env_id).max_episode_steps
         if max_episode_steps < 1:
             raise ValueError("max_episode_steps must be positive")
-        self.max_episode_steps = min(horizon, max_episode_steps)
+        self.max_episode_steps = (
+            max_episode_steps if horizon is None else min(horizon, max_episode_steps)
+        )
         modes = REGISTERED_ENVS[self.env_id].cls.SUPPORTED_OBS_MODES
         obs_mode = (
             "rgbd" if "any_textures" in modes or "rgbd" in modes else "rgb+segmentation"
@@ -453,18 +351,23 @@ class ManiSkillArm:
         from mani_skill.utils.geometry.trimesh_utils import get_component_mesh
 
         if not hasattr(self, "_pad_meshes"):
-            self._pad_meshes = []
+            pad_meshes = []
             for tip in self.fingertips:
                 link = tip
                 mesh = get_component_mesh(link._objs[0], to_world_frame=False)
                 while mesh is None:
-                    link = link.joint.parent_link
+                    link = getattr(link.joint, "parent_link", None)
+                    if link is None:
+                        raise UnsupportedRobotPolicy(
+                            f"{self.agent.uid}: no collision mesh for fingertip {tip.name}"
+                        )
                     mesh = get_component_mesh(link._objs[0], to_world_frame=False)
                 vertices = mesh.vertices
                 if self.agent.uid == "so100":
                     marker = transform(link.pose.inv() * tip.pose)[:3, 3]
                     vertices = _so100_pad_edge(mesh, marker)
-                self._pad_meshes.append((link, vertices))
+                pad_meshes.append((link, vertices))
+            self._pad_meshes = pad_meshes
         points = []
         for link, vertices in self._pad_meshes:
             pose = transform(link.pose)
@@ -530,7 +433,6 @@ class ManiSkillArm:
         ctrl = self.arm
         relative = np.linalg.solve(transform(ctrl.root_link.pose), world)
         if ctrl.config.use_delta:
-            # The Bridge controller integrates deltas from its previous target.
             reference = transform(
                 ctrl._target_pose if ctrl.config.use_target else ctrl.ee_pose_at_base
             )

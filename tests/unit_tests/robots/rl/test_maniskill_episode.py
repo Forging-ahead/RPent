@@ -114,7 +114,11 @@ def test_recycling_closes_maniskill_recorder():
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a ManiSkill GPU runtime",
 )
-def test_native_worker_seed_camera_and_timeout(tmp_path):
+def test_native_worker_seed_camera_and_timeout(tmp_path, monkeypatch):
+    import gymnasium as gym
+    import mani_skill.envs  # noqa: F401 - register native tasks
+
+    monkeypatch.setattr(gym.spec("PickCube-v1"), "max_episode_steps", None)
     host = _WorkerSessionHost("maniskill", None, 120, None, None, 0)
     req = {
         "task": {"task_name": "PickCube-v1", "seed": 0},
@@ -194,8 +198,9 @@ def test_so100_jaw_clearance_in_action_receipts(task):
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a native GPU renderer",
 )
-def test_physx_back_projection_and_grasp_axes():
+def test_physx_back_projection_and_grasp_axes(monkeypatch):
     import numpy as np
+    from mani_skill.utils.geometry import trimesh_utils
 
     from robots.rl.envs.maniskill import LocalManiSkillEnv, transform
     from robots.rl.toolkit import RLToolkit
@@ -226,6 +231,10 @@ def test_physx_back_projection_and_grasp_axes():
         tk.include_jaw_mm = False
         assert "jaw_mm" not in tk._robot_state()
         tk.include_jaw_mm = True
+        with monkeypatch.context() as patch:
+            patch.setattr(trimesh_utils, "get_component_mesh", lambda *a, **kw: None)
+            with pytest.raises(ValueError, match="no collision mesh for fingertip"):
+                tk._robot_state()
         assert tk._robot_state()["jaw_mm"] > 0
         robot = arm.robot
         initial = robot.get_qpos().clone()
@@ -269,19 +278,20 @@ def test_physx_back_projection_and_grasp_axes():
     reason="requires a native GPU renderer",
 )
 @pytest.mark.parametrize(
-    "task",
+    ("task", "reset_gap_mm"),
     [
-        "TwoRobotPickCube-v1",
-        "PickCubeSO100-v1",
-        "PickCubeWidowXAI-v1",
-        "UnitreeG1TransportBox-v1",
-        "SO100GraspCube-v1",
-        "InsertFlower-v1",
-        "DrawTriangle-v1",
-        "DrawSVG-v1",
+        ("TwoRobotPickCube-v1", 80.0),
+        ("PickCubeSO100-v1", 77.5),
+        ("PickCubeWidowXAI-v1", 52.1),
+        ("UnitreeG1TransportBox-v1", 109.4),
+        ("UnitreeG1PlaceAppleInBowl-v1", 109.4),
+        ("SO100GraspCube-v1", 77.0),
+        ("InsertFlower-v1", 61.6),
+        ("DrawTriangle-v1", None),
+        ("DrawSVG-v1", None),
     ],
 )
-def test_native_tool_axes(task):
+def test_native_tool_axes(task, reset_gap_mm):
     import numpy as np
     from scipy.spatial.transform import Rotation
 
@@ -292,9 +302,21 @@ def test_native_tool_axes(task):
     try:
         toolkit = RLToolkit(
             environment="maniskill",
+            include_jaw_mm=True,
             runtime_kwargs={"env": env, "max_episode_steps": 50, "sam3_client": None},
         )
         prim = toolkit._primitives
+        state = toolkit._robot_state()
+        gap = prim.jaw_mm()
+        if reset_gap_mm is None:
+            assert gap is None and "jaw_mm" not in state
+        elif prim.dual_arm:
+            assert set(gap) == {"left", "right"}
+            for side, width in gap.items():
+                assert state[side]["jaw_mm"] == width
+                assert width == pytest.approx(reset_gap_mm, abs=1)
+        else:
+            assert state["jaw_mm"] == gap == pytest.approx(reset_gap_mm, abs=1)
         if task == "SO100GraspCube-v1":
             rgb, points, _ = prim.capture("base_camera")
             assert rgb.shape == points.shape == (1024, 1024, 3)
