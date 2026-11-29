@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
+from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from robots.rl import geometry
@@ -31,12 +32,14 @@ from robots.rl.geometry import (
     world_from_depth,
 )
 from robots.rl.perception import RecordedPerception
-from robots.rl.toolkit import ActionBatch, DualArmBatch
+from robots.rl.toolkit import ActionBatch, DualArmBatch, MoveAction
 from robots.rl.units import CAMERAS
-from rpent.tools import ToolResult
+from rpent.tools import ToolResult, tool
 
 # Planner instructions for the scored ManiSkill tasks.
 TASK_DESCRIPTIONS = {
+    "DrawSVG-v1": "Trace the given SVG outline on the canvas with a red line.",
+    "DrawTriangle-v1": "Trace the triangular outline on the canvas with a red line.",
     "FMBAssembly1Easy-v1": "Fit the green bridge piece onto the red assembly board.",
     "LiftPegUpright-v1": "Stand the peg upright on the table.",
     "PegInsertionSide-v1": "Insert the orange end of the peg into the hole in the box.",
@@ -50,6 +53,7 @@ TASK_DESCRIPTIONS = {
     "PullCube-v1": "Pull the cube into the target region.",
     "PullCubeTool-v1": "Use the L-shaped tool to pull the distant cube within reach.",
     "PushCube-v1": "Push the cube across the table into the target region.",
+    "PushT-v1": "Push the T-shaped block until it overlaps the matching target.",
     "RollBall-v1": "Roll the ball into the target region at the far end of the table.",
     "SO100GraspCube-v1": "Hold the cube off the table with the arm in its rest pose.",
     "StackCube-v1": "Stack the red cube on the green cube and leave it balanced there.",
@@ -57,6 +61,22 @@ TASK_DESCRIPTIONS = {
     "TwoRobotPickCube-v1": "Use the two arms to bring the red cube to the target position.",
     "TwoRobotStackCube-v1": "Stack the blue cube on the green cube in the target region and release both cubes.",
 }
+
+
+class ToolTipBatch(ActionBatch):
+    @tool
+    def execute_actions(
+        self,
+        actions: Annotated[list[MoveAction], Field(min_length=1)],
+        observe: str = "none",
+    ) -> ToolResult:
+        """Execute 1..K move_to commands for the fixed tool tip in order.
+
+        Args:
+            actions: Ordered target poses. Omitted components keep their measured values.
+            observe: Request none, all, or a declared camera after the batch.
+        """
+        return self._execute_actions(actions, observe=observe)
 
 
 def _unbatch(value):
@@ -186,16 +206,18 @@ class Measurement:
 
     xyz: np.ndarray
     rotation: np.ndarray
-    opening: float
+    opening: float | None
 
     def state(self) -> dict[str, Any]:
-        return {
+        state = {
             "pose": {
                 "xyz": [round(float(value), 4) for value in self.xyz],
                 "orientation_rpy": geometry.rpy_of(self.rotation),
             },
-            "opening": round(self.opening, 3),
         }
+        if self.opening is not None:
+            state["opening"] = round(self.opening, 3)
+        return state
 
 
 def _clip_norm(vector: np.ndarray, limit: float) -> np.ndarray:
@@ -222,7 +244,8 @@ class ManiSkillArm:
                 f"{episode.env_id}: {agent.uid} has no mapped arm for move_to"
             )
         gripper_names = getattr(agent, "gripper_joint_names", ())
-        if not gripper_names:
+        self.has_gripper = bool(gripper_names)
+        if not self.has_gripper and agent.uid != "panda_stick":
             raise UnsupportedRobotPolicy(
                 f"{episode.env_id}: {agent.uid} needs a gripper for set_gripper"
             )
@@ -253,12 +276,16 @@ class ManiSkillArm:
             self.arm_indices = np.asarray(self.arm.active_joint_indices)
             space = self.arm.single_action_space
             self.arm_bounds = (space.low, space.high)
-        self.pin = self.robot.create_pinocchio_model()
+        if self.has_gripper or self.arm_indices is not None:
+            self.pin = self.robot.create_pinocchio_model()
         self.arm_mask = np.array(
             [j.name in self.arm_names for j in self.robot.active_joints]
         )
         self.gripper = self.parts.get("gripper")
-        self._calibrate_gripper(gripper_names)
+        if self.has_gripper:
+            self._calibrate_gripper(gripper_names)
+        else:
+            self.tool_rotation = np.eye(3)
         self.opening_target = self._opening()
         self.last = self._hold_command()
 
@@ -362,6 +389,8 @@ class ManiSkillArm:
         return round(float(gap) * 1000, 1)
 
     def _opening(self):
+        if not self.has_gripper:
+            return None
         q = np.asarray(self.robot.get_qpos())[0, self.finger_index]
         travel = self.open_position - self.closed_position
         return float(np.clip((q - self.closed_position) / travel, 0, 1))
@@ -466,6 +495,8 @@ class ManiSkillArm:
         return np.clip(solution[self.arm_indices], *self.arm_bounds)
 
     def _command_gripper(self, action, opening):
+        if opening is None:
+            return
         self.opening_target = opening
         q = self.closed_position + opening * (self.open_position - self.closed_position)
         if self.gripper is None:
@@ -554,6 +585,8 @@ class ManiSkillArm:
 
     def set_gripper(self, opening: float) -> ToolResult:
         """Change the jaw opening while holding the measured TCP pose."""
+        if not self.has_gripper:
+            raise UnsupportedRobotPolicy(f"{self.agent.uid} has no gripper")
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         config = self._config
@@ -614,6 +647,8 @@ class ManiSkillRLPrimitives(RecordedPerception):
             return ActionBatch(toolkit).execute_actions, (cameras,) * 3
         capabilities = perception.tool_capabilities
         batch_type = DualArmBatch if capabilities["dual_arm"] else ActionBatch
+        if not capabilities["gripper"]:
+            batch_type = ToolTipBatch
         batch = batch_type(toolkit).execute_actions
         rgb = capabilities["rgb_cameras"]
         return batch, (
@@ -667,7 +702,7 @@ class ManiSkillRLPrimitives(RecordedPerception):
             "depth_cameras": list(self.depth_cameras),
             "segment": bool(self.cameras) and self._sam3 is not None,
             "dual_arm": self.dual_arm,
-            "gripper": True,
+            "gripper": all(arm.has_gripper for arm in self.arms.values()),
         }
         table = getattr(getattr(native, "table_scene", None), "table", None)
         mesh = table.get_first_collision_mesh() if table is not None else None
@@ -704,6 +739,8 @@ class ManiSkillRLPrimitives(RecordedPerception):
         return bool(success)
 
     def jaw_mm(self):
+        if not self.tool_capabilities["gripper"]:
+            return None
         widths = {side: arm.jaw_mm() for side, arm in self.arms.items()}
         return widths if self.dual_arm else widths["arm"]
 
@@ -741,7 +778,11 @@ class ManiSkillRLPrimitives(RecordedPerception):
                 "base_rotation": mount[:3, :3],
                 f"{self.surface_kind}_top_xyz": self.surface,
             }
-        calibration["tcp"] = "native_grasp_tcp"
+        calibration["tcp"] = (
+            "native_grasp_tcp"
+            if self.tool_capabilities["gripper"]
+            else "native_tool_tip"
+        )
         coords = Coordinates.from_control({"coordinate_calibration": calibration})
         self.coordinates = (
             coords.after(self.coordinates) if hasattr(self, "coordinates") else coords

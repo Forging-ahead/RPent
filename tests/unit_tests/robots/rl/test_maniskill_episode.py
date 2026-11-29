@@ -40,6 +40,11 @@ from robots.rl.toolkit import episode_tools
             {"action": "move_lift", "delta_cm": 2},
         ),
         (
+            "stick",
+            {"action": "move_to", "xyz": [2, 4, 8]},
+            {"action": "set_gripper", "opening": 0},
+        ),
+        (
             "dual",
             {"action": "set_gripper", "arm": "left", "opening": 0},
             {"action": "set_gripper", "opening": 0},
@@ -52,7 +57,7 @@ def test_schema_follows_active_robot(profile, allowed, rejected):
         "rgb_cameras": ("base", "wrist"),
         "depth_cameras": ("base",),
         "segment": False,
-        "gripper": True,
+        "gripper": profile != "stick",
         "dual_arm": profile == "dual",
     }
     tools = {t.name: t for t in episode_tools(None, "maniskill", perception=perception)}
@@ -194,6 +199,53 @@ def test_unrecorded_action_respects_visual_goal_visibility(task, has_goal, tmp_p
         else:
             assert "goal" not in initial
             assert "goal" not in receipt["final_state"]
+    finally:
+        host.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RPENT_TEST_MANISKILL") != "1",
+    reason="requires a native GPU renderer",
+)
+@pytest.mark.parametrize("task", ["DrawSVG-v1", "DrawTriangle-v1", "PushT-v1"])
+def test_panda_stick_visual_action(task, tmp_path):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    host = _WorkerSessionHost("maniskill", None, 120, None, None, 0)
+    try:
+        opened = host.open(
+            {
+                "task": {"task_name": task, "seed": 0},
+                "record_artifacts": False,
+                "include_jaw_mm": True,
+                "output_dir": str(tmp_path),
+            }
+        )
+        assert "base_camera" in opened["image_cameras"]
+        Image.open(io.BytesIO(opened["images"][0])).verify()
+        initial = json.loads(opened["initial_observation"])["state"]
+        prim = host._toolkit._primitives
+        agent = prim.env.scene.unwrapped.agent
+        tip = np.asarray(agent.tcp.pose.p)[0]
+        wrist = np.asarray(agent.robot.links_map["panda_hand"].pose.p)[0]
+        shaft = (tip - wrist) @ prim.coordinates.rotation
+        pose = initial["pose"]
+        assert pose["xyz"] == pytest.approx(
+            100 * prim.coordinates.points(tip), abs=0.01
+        )
+        axis = Rotation.from_euler("xyz", pose["orientation_rpy"]).as_matrix()[:, 2]
+        np.testing.assert_allclose(axis, shaft / np.linalg.norm(shaft), atol=1e-3)
+
+        x, y, z = pose["xyz"]
+        move = {"action": "move_to", "xyz": [x, y, z + 1]}
+        result = host.execute(
+            {"name": "execute_actions", "arguments": {"actions": [move]}}
+        )
+        receipt = json.loads(result["text"])
+        assert receipt["results"][0]["env_steps"] > 0
+        for state in (initial, receipt["final_state"]):
+            assert {"goal", "opening", "jaw_mm"}.isdisjoint(state)
     finally:
         host.close()
 
