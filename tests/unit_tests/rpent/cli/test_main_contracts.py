@@ -25,6 +25,10 @@ from typing import Any
 
 import pytest
 
+from rpent.planner.check import EXTERNALLY_CONFIGURED_PLANNERS
+from rpent.robots import RunConfig
+from rpent.utils.mcp_servers import McpServerSpec
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ROBOT_HELP_CASES = [
     ("libero", ("--suite", "--task", "--libero-type")),
@@ -108,6 +112,8 @@ def _capture_validated_args(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
 ) -> tuple[str, Any]:
+    from rpent.cli import dashboard
+
     cli = _cli_module()
     captured: dict[str, Any] = {}
 
@@ -135,6 +141,11 @@ def _capture_validated_args(
         cli, "enumerate_robots", lambda: ("libero", "robocasa", "robotwin")
     )
     monkeypatch.setattr(cli, "get_robot_spec", get_robot_spec)
+    monkeypatch.setattr(
+        dashboard,
+        "run_dashboard_session",
+        lambda args, robot_spec, *, parser: parse_config(args),
+    )
     monkeypatch.setattr(sys, "argv", ["rpent", *argv])
 
     with pytest.raises(ConfigCaptured):
@@ -147,11 +158,13 @@ def test_public_cli_help_runs_from_source_checkout_without_a_robot_runtime() -> 
 
     assert result.returncode == 0, result.stderr
     assert "RPent: Agentic Infrastructure for the Physical World" in result.stdout
+    assert "with api, claude_code, or codex" in " ".join(result.stdout.split())
     for option in (
         "--robot",
         "--env",
         "--planner",
         "--output-dir",
+        "--record-trajectory",
         "--dashboard",
         "--tui",
     ):
@@ -183,6 +196,7 @@ def test_shared_cli_defaults_reach_robot_config_parser(
     assert robot_name == "libero"
     assert args.robot_name == "libero"
     assert args.planner == "api"
+
     assert args.model is None
     assert args.max_turns == 100
     assert args.max_tokens == 8192
@@ -192,11 +206,33 @@ def test_shared_cli_defaults_reach_robot_config_parser(
     assert args.dashboard_port == 0
     assert args.dashboard_language == "en"
     assert args.memory_profile == "hf"
+    assert args.record_trajectory is False
+
+
+@pytest.mark.parametrize(
+    ("channel", "attribute"),
+    [("--tui", "tui"), ("--interactive", "tui"), ("--dashboard", "dashboard")],
+)
+@pytest.mark.parametrize("planner", ["gemini_cli", "opencode"])
+def test_acp_harness_interactive_modes_reach_robot_configuration(
+    monkeypatch, channel, attribute, planner
+):
+    _, args = _capture_validated_args(
+        monkeypatch, ["--robot", "libero", "--planner", planner, channel]
+    )
+    assert args.planner == planner
+    assert getattr(args, attribute) is True
 
 
 @pytest.mark.parametrize(
     ("planner", "default_effort"),
-    [("api", "high"), ("codex", "none"), ("claude_code", "none")],
+    [
+        ("api", "high"),
+        ("codex", "none"),
+        ("claude_code", "none"),
+        ("gemini_cli", "none"),
+        ("opencode", "none"),
+    ],
 )
 @pytest.mark.parametrize("explicit_effort", [None, "none", "low", "xhigh"])
 def test_cli_reasoning_effort_defaults_and_explicit_overrides(
@@ -338,18 +374,17 @@ def test_shared_cli_validation_stops_before_robot_runtime(
 
 
 @pytest.mark.parametrize(
-    ("planner", "env_var"),
-    [("claude_code", "ANTHROPIC_BASE_URL"), ("codex", "CODEX_BASE_URL")],
+    "planner",
+    EXTERNALLY_CONFIGURED_PLANNERS,
 )
 def test_run_cli_rejects_base_url_for_the_backends_that_ignore_it(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     planner: str,
-    env_var: str,
 ) -> None:
     """build_planner forwards base_url to the api model alone.
 
-    Accepting the flag for these two would drop it without a word, which is
+    Accepting the flag for these backends would drop it without a word, which is
     how a run ends up talking to an endpoint the user thought they had
     overridden.
     """
@@ -375,7 +410,7 @@ def test_run_cli_rejects_base_url_for_the_backends_that_ignore_it(
     with pytest.raises(SystemExit):
         cli.main()
 
-    assert env_var in capsys.readouterr().err
+    assert "uses its existing backend configuration" in capsys.readouterr().err
 
 
 def test_transcript_serialization_strips_nested_images_without_mutating_input() -> None:
@@ -526,13 +561,14 @@ def test_handoff_message_lists_prior_attempts_deterministically(tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
-    ("interactive", "outcome"),
+    ("interactive", "outcome", "record_trajectory"),
     [
-        (False, "success"),
-        (True, "success"),
-        (False, "request_budget"),
-        (True, "request_budget"),
-        (False, "response_truncated"),
+        (False, "success", True),
+        (True, "success", True),
+        (False, "request_budget", False),
+        (False, "request_budget", True),
+        (True, "request_budget", True),
+        (False, "response_truncated", True),
     ],
 )
 def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
@@ -540,14 +576,19 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
     monkeypatch: pytest.MonkeyPatch,
     interactive: bool,
     outcome: str,
+    record_trajectory: bool,
 ) -> None:
     cli = _cli_module()
+    from rpent.dashboard.events import NullDashboardEventSink
     from rpent.planner.base import PlannerResult
     from rpent.robots import PromptBundle, RobotSpec, RunConfig
-    from rpent.tools import common
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit, common
     from rpent.tools.toolkit import ToolResult
 
     calls: dict[str, Any] = {}
+    stores = []
+    toolkits = []
     model_requests = 0
 
     class FakeMemoryManager:
@@ -561,14 +602,19 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
         def stop(self) -> None:
             self.stopped = True
 
-    class FakeToolkit:
+    class FakeToolkit(Toolkit):
         def __init__(self) -> None:
             self.calls: list[tuple[str, dict[str, Any]]] = []
             self.closed = False
-            self.memory = FakeMemoryManager()
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(), memory=FakeMemoryManager()
+            )
 
-        def execute_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
-            self.calls.append((name, args))
+        def _register_common_tools(self):
+            self.add_tool(common.CommonTools.finish.with_handler(self.finish))
+
+        def finish(self, **args: Any) -> ToolResult:
+            self.calls.append(("finish", args))
             if outcome == "request_budget":
                 return ToolResult(data={"error": "finish refused"})
             return ToolResult(
@@ -581,19 +627,7 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
 
         def close(self) -> None:
             self.closed = True
-
-        def list_tools(self):
-            return (
-                common.CommonTools.finish.with_handler(
-                    lambda **args: ToolResult(data=args)
-                ),
-            )
-
-        def resume_calls(self):
-            pass
-
-        def cancel_active_and_wait(self) -> None:
-            pass
+            super().close()
 
         def solved(self) -> bool:
             return outcome != "request_budget" and any(
@@ -705,7 +739,12 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
         return planner
 
     def get_toolkit(*args: Any, **kwargs: Any) -> FakeToolkit:
+        nonlocal toolkit
         calls["get_toolkit"] = (args, kwargs)
+        toolkit = FakeToolkit()
+        toolkits.append(toolkit)
+        toolkit._state = EnvState(kwargs["state_output_dir"])
+        stores.append(toolkit.state)
         return toolkit
 
     def reject_memory_sync(*args: Any, **kwargs: Any) -> None:
@@ -738,16 +777,42 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
             str(tmp_path / "memory"),
             "--output-dir",
             str(tmp_path),
+            "--codex-sandbox",
+            "read-only",
             "--max-turns",
             "4",
             "--explore-sessions",
             "3" if outcome == "response_truncated" else "2",
             *(["--tui"] if interactive else []),
+            *(["--record-trajectory"] if record_trajectory else []),
         ],
     )
 
     assert cli.main() == 0
     assert calls["build_planner"][1]["interactive"] is interactive
+    assert calls["build_planner"][1]["codex_sandbox"] == "read-only"
+    saved_tasks = {
+        data["task_id"]: data
+        for path in tmp_path.glob("**/trajectories/*/task.json")
+        for data in [json.loads(path.read_text())["task"]]
+    }
+    if record_trajectory:
+        assert len(saved_tasks) == len(stores)
+        for store in stores:
+            task = store.get_task()
+            assert task.ended_at is not None
+            assert saved_tasks[task.task_id]["status"] == task.status
+        assert [store.get_task().status for store in stores] == (
+            ["failed", "completed"]
+            if outcome == "response_truncated"
+            else ["completed"] * len(stores)
+        )
+        if outcome == "request_budget":
+            assert all(store.get_task().stop_reason == "tool_limit" for store in stores)
+    else:
+        assert all(store.get_task() is None for store in stores)
+        assert all(store.planner_records() == [] for store in stores)
+        assert not list(tmp_path.glob("**/trajectories"))
     assert toolkit.closed is True
     assert daemon.stopped is True
     assert calls["get_toolkit"][1]["runtime_kwargs"] == {"runtime": "simulated"}
@@ -756,7 +821,8 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
     transcript = json.loads((tmp_path / "transcript_libero_s0.json").read_text())
     if outcome == "request_budget":
         assert calls["planner_count"] == 2
-        assert len(toolkit.calls) == 8
+        assert [len(instance.calls) for instance in toolkits] == [4, 4]
+        assert all(instance.closed for instance in toolkits)
         assert "write_recipe" not in calls
         assert calls["merge_memory"] == {
             "cell_tag": "libero_s0",
@@ -803,7 +869,18 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
     ]
 
 
-@pytest.mark.parametrize("planner_name", ["codex", "flash"])
+@pytest.mark.parametrize(
+    ("planner_name", "record_trajectory"),
+    [
+        ("api", False),
+        ("api", True),
+        ("claude_code", False),
+        ("claude_code", True),
+        ("codex", False),
+        ("codex", True),
+        ("flash", True),
+    ],
+)
 @pytest.mark.parametrize(
     "planner_error", [None, "RuntimeError: Grasp not held; replay stopped"]
 )
@@ -812,13 +889,16 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     monkeypatch: pytest.MonkeyPatch,
     planner_name: str,
     planner_error: str | None,
+    record_trajectory: bool,
 ) -> None:
     cli = _cli_module()
     from rpent.evaluation import RunFinalizationContext, write_json_atomic
     from rpent.planner.base import PlannerResult
     from rpent.robots import PromptBundle, RobotSpec, RunConfig
+    from rpent.session import EnvState
 
     captured: list[RunFinalizationContext] = []
+    capture_enabled = record_trajectory and planner_name != "flash"
 
     class FakeDaemon:
         stopped = False
@@ -829,6 +909,7 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     class FakeToolkit:
         memory = SimpleNamespace()
         closed = False
+        state = EnvState(tmp_path / "state")
         drained = False
 
         def cancel_active_and_wait(self) -> None:
@@ -848,6 +929,11 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     class FakePlanner:
         def solve(self, **kwargs: Any) -> PlannerResult:
             del kwargs
+            task = robot_toolkit.state.get_task()
+            if capture_enabled:
+                assert task.status == "running"
+            else:
+                assert task is None
             return PlannerResult(
                 finish_result={"status": "success", "summary": "planner claim"},
                 messages=[],
@@ -871,6 +957,22 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     def finalize_run(context: RunFinalizationContext) -> Path:
         captured.append(context)
         assert robot_toolkit.closed is True
+        if capture_enabled:
+            task = robot_toolkit.state.get_task()
+            assert task.status == ("failed" if planner_error else "completed")
+            assert task.result.data["environment_success"] is False
+            assert task.instruction == "task\n"
+            assert task.config.data["arguments"]["planner"] == planner_name
+            assert task.config.data["arguments"]["record_trajectory"] is True
+            assert task.config.data["run"]["output_dir"] == str(tmp_path)
+            saved_task = json.loads(
+                (robot_toolkit.state.trajectory_dir / "task.json").read_text()
+            )["task"]
+            assert saved_task["task_id"] == task.task_id
+            assert saved_task["status"] == task.status
+        else:
+            assert robot_toolkit.state.get_task() is None
+            assert not (tmp_path / "state" / "trajectories").exists()
         return write_json_atomic(
             context.output_dir / "result.json",
             {
@@ -914,6 +1016,7 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
             "1",
             "--planner",
             planner_name,
+            *(["--record-trajectory"] if record_trajectory else []),
             "--model",
             "gpt-5.5",
             "--reasoning-effort",
@@ -956,6 +1059,72 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     assert daemon.stopped is True
 
 
+def test_prompt_hook_failure_stops_the_started_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hook runs after ``init_runtime`` and before the agent-loop cleanup."""
+    cli = _cli_module()
+    from rpent.robots import PromptBundle, RobotSpec, RunConfig
+
+    class FakeDaemon:
+        stopped = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    def add_cli_args(parser: Any, use_dashboard: bool) -> None:
+        del use_dashboard
+        parser.add_argument("--task-name", required=True)
+
+    def parse_config(args: Any) -> RunConfig:
+        return RunConfig(
+            recipe_tag=args.task_name,
+            output_dir=Path(args.output_dir),
+            prompt_vars={"memory_dir": args.memory_dir},
+            task_desc={"task_name": args.task_name},
+        )
+
+    def prepare_prompt_vars(*args: Any) -> dict[str, Any]:
+        raise RuntimeError("capability probe failed")
+
+    daemon = FakeDaemon()
+    robot_spec = RobotSpec(
+        name="testrobot",
+        prompts=PromptBundle(
+            system=lambda variables: "system",
+            user=lambda variables: "task",
+        ),
+        add_cli_args=add_cli_args,
+        parse_config=parse_config,
+        init_runtime=lambda *args: ([daemon], {"runtime": "simulated"}),
+        prepare_prompt_vars=prepare_prompt_vars,
+    )
+
+    monkeypatch.setattr(cli, "enumerate_robots", lambda: ("testrobot",))
+    monkeypatch.setattr(cli, "get_robot_spec", lambda name: robot_spec)
+    monkeypatch.setattr(cli, "build_planner", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "testrobot",
+            "--task-name",
+            "OpenDrawer",
+            "--memory-profile",
+            "local",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="capability probe failed"):
+        cli.main()
+
+    assert daemon.stopped is True
+
+
 @pytest.mark.parametrize("dashboard", [False, True])
 @pytest.mark.parametrize(
     "options, message",
@@ -990,3 +1159,201 @@ def test_invalid_memory_source_fails_before_startup(
         cli.main()
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_shared_mcp_servers_merge_into_run_config(tmp_path: Path) -> None:
+    cli = _cli_module()
+
+    run_config = RunConfig(
+        recipe_tag="run",
+        output_dir=tmp_path,
+        prompt_vars={},
+        task_desc={},
+    )
+    shared = (McpServerSpec(name="lights", url="https://lights.example/mcp"),)
+
+    merged = cli._with_shared_mcp_servers(run_config, shared)
+
+    assert merged.mcp_servers == shared
+    assert run_config.mcp_servers == ()
+
+
+def test_shared_mcp_servers_reject_collision_with_robot_config(tmp_path: Path) -> None:
+    cli = _cli_module()
+
+    run_config = RunConfig(
+        recipe_tag="run",
+        output_dir=tmp_path,
+        prompt_vars={},
+        task_desc={},
+        mcp_servers=(McpServerSpec(name="web", url="https://robot.example/mcp"),),
+    )
+    shared = (McpServerSpec(name="web", url="https://shared.example/mcp"),)
+
+    with pytest.raises(ValueError, match="duplicate MCP server name 'web'"):
+        cli._with_shared_mcp_servers(run_config, shared)
+
+
+def test_cli_loads_mcp_config_and_merges_with_robot_servers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cli = _cli_module()
+    shared = tmp_path / "mcp.yaml"
+    shared.write_text(
+        "mcp_servers:\n"
+        "  power:\n"
+        "    url: http://127.0.0.1:8765/mcp\n"
+        "    tools: [read_power_meter]\n"
+    )
+    captured_configs: list[RunConfig] = []
+
+    def add_cli_args(parser, use_dashboard: bool) -> None:
+        del use_dashboard
+        parser.add_argument("--suite", default="s")
+
+    def parse_config(args) -> RunConfig:
+        del args
+        return RunConfig(
+            recipe_tag="run",
+            output_dir=tmp_path / "out",
+            prompt_vars={},
+            task_desc={},
+            mcp_servers=(McpServerSpec(name="dock", url="http://127.0.0.1:8766/mcp"),),
+        )
+
+    def fake_get_toolkit(name: str, **kwargs: Any) -> Any:
+        del name
+        captured_configs.append(kwargs["config"])
+        raise RuntimeError("stop after toolkit capture")
+
+    monkeypatch.setattr(cli, "enumerate_robots", lambda: ("libero",))
+    monkeypatch.setattr(cli, "get_toolkit", fake_get_toolkit)
+    monkeypatch.setattr(
+        cli,
+        "get_robot_spec",
+        lambda name: SimpleNamespace(
+            name=name,
+            add_cli_args=add_cli_args,
+            parse_config=parse_config,
+            init_runtime=lambda *args: ([], {}),
+            prepare_memory=None,
+            prepare_prompt_vars=None,
+            prompts=SimpleNamespace(render=lambda *args, **kwargs: "prompt"),
+            validate_args=None,
+            resolve_dashboard=None,
+            finalize_run=None,
+            supports_exploration=False,
+            supports_human_interactive_exploration=False,
+            is_real_robot=False,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "libero",
+            "--planner",
+            "gemini_cli",
+            "--memory-profile",
+            "local",
+            "--mcp-config",
+            str(shared),
+        ],
+    )
+
+    assert cli.main() == 1
+    assert len(captured_configs) == 1
+    assert [spec.name for spec in captured_configs[0].mcp_servers] == ["dock", "power"]
+    assert captured_configs[0].mcp_servers[1].tools == ("read_power_meter",)
+
+
+def test_cli_rejects_mcp_config_with_flash_planner(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    cli = _cli_module()
+    started = False
+
+    def init_runtime(*args: Any) -> tuple[list[Any], dict[str, Any]]:
+        nonlocal started
+        started = True
+        return [], {}
+
+    monkeypatch.setattr(cli, "enumerate_robots", lambda: ("libero",))
+    monkeypatch.setattr(
+        cli,
+        "get_robot_spec",
+        lambda name: SimpleNamespace(
+            name=name,
+            add_cli_args=lambda parser, use_dashboard: None,
+            parse_config=lambda args: RunConfig(
+                recipe_tag="run",
+                output_dir=tmp_path / "out",
+                prompt_vars={},
+                task_desc={},
+            ),
+            init_runtime=init_runtime,
+            run_flash=object(),
+            validate_args=None,
+            resolve_dashboard=None,
+            supports_exploration=False,
+            supports_human_interactive_exploration=False,
+            is_real_robot=False,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "libero",
+            "--planner",
+            "flash",
+            "--mcp-config",
+            str(tmp_path / "mcp.yaml"),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 2
+    assert (
+        "--mcp-config is not supported with --planner flash" in capsys.readouterr().err
+    )
+    assert started is False
+
+
+def test_cli_rejects_a_missing_mcp_config(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    cli = _cli_module()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "libero",
+            "--suite",
+            "libero_object",
+            "--task",
+            "0",
+            "--seed",
+            "0",
+            "--mcp-config",
+            str(tmp_path / "missing.yaml"),
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        cli.main()
+
+    assert "MCP config not found" in capsys.readouterr().err
