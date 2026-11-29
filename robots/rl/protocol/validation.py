@@ -1,0 +1,86 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Pure-stdlib tool argument relational validation and actionable feedback hints."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Environment -> action_kind used to route execute_actions argument hints without
+# importing simulator or pydantic dependencies.
+_ENV_ACTION_KIND: dict[str, str] = {
+    "libero": "single_arm",
+    "robolab": "single_arm",
+    "robocasa": "mobile",
+    "metaworld": "position_only",
+    "robotwin": "dual_arm",
+    "robodojo": "dual_arm",
+    "maniskill": "dynamic",
+}
+
+
+def register_env_action_kind(environment: str, action_kind: str) -> None:
+    """Register or update the action_kind used for ``argument_hint``."""
+    _ENV_ACTION_KIND[environment] = action_kind
+
+
+def validate_relations(name: str, arguments: dict[str, Any]) -> None:
+    """Validate cross-field box/z-range invariants not expressible in JSON Schema."""
+    del name
+    box = arguments.get("box")
+    if box is not None:
+        if not isinstance(box, list) or len(box) != 4:
+            raise ValueError("box must be [row_min, col_min, row_max, col_max]")
+        if box[0] >= box[2] or box[1] >= box[3]:
+            raise ValueError("box must have row_min < row_max and col_min < col_max")
+    z_key = "z_range_cm" if "z_range_cm" in arguments else "z_range_m"
+    z = arguments.get(z_key)
+    if z is not None:
+        if not isinstance(z, list) or len(z) != 2:
+            raise ValueError(f"{z_key} must have 2 elements [low, high]")
+        if z[0] > z[1]:
+            raise ValueError(f"{z_key} must be [low,high] with low <= high")
+
+
+def argument_hint(name: str, environment: str = "libero") -> str:
+    """Short actionable model feedback on invalid tool arguments."""
+    if name == "execute_actions":
+        kind = _ENV_ACTION_KIND.get(environment, "single_arm")
+        if kind == "dynamic":
+            return (
+                "Use the declared actions for this robot. "
+                "Set observe to none, all, or a declared camera."
+            )
+        if kind == "position_only":
+            return (
+                "Use move_to with xyz only (fixed wrist orientation) or "
+                "set_gripper with opening 0..1 in execute_actions; optional "
+                "observe must be none, all, or a declared camera."
+            )
+        if kind == "dual_arm":
+            return (
+                "Follow the declared native action fields and orientation "
+                "convention; include the selected arm where required and use "
+                "none, all, or a declared camera for observe."
+            )
+        return (
+            "Supply a non-empty actions list within K; each item must be "
+            "move_to with a target or set_gripper with opening 0..1, and "
+            "optional observe must be none, all, or a declared camera."
+        )
+    return {
+        "segment": "Supply exactly one non-empty prompt or point [row,col]; follow the tool's camera/step requirements.",
+        "back_project": "Supply exactly one pixel, box or mask_id; pixel/box must match the displayed camera and frame.",
+    }.get(name, "Follow the declared required fields and value ranges.")

@@ -25,7 +25,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from robots.rl.envs import primitive_owner
+from robots.rl.envs import get_env_spec, primitive_owner
 from robots.rl.geometry import NATIVE_SIZE
 from robots.rl.perception import RecordedPerception
 from robots.rl.units import (
@@ -33,10 +33,8 @@ from robots.rl.units import (
     CENTIMETERS,
     EPISODE_CONTRACT_VERSION,
     argument_hint,
-    coordinate_definition,
     default_image_size,
-    model_tool,
-    strict_tool,
+    publish_tool_schema,
     validate_relations,
 )
 from rpent.dashboard.events import DashboardEventSink, NullDashboardEventSink
@@ -372,7 +370,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         "Older reasoning or camera images may be removed from the conversation. "
         "Use a new view when you need pixels absent from the current history."
     )
-    return CENTIMETERS.description("\n\n".join(sections))
+    return CENTIMETERS.description("\n\n".join(sections), strip_examples=False)
 
 
 def user_prompt(variables: Mapping[str, object] | None = None) -> str:
@@ -397,6 +395,15 @@ def render_prompts(
     return system_prompt(variables), user_prompt(variables)
 
 
+_ACTION_BATCH_BY_KIND: dict[str, type[ActionBatch]] = {
+    "single_arm": ActionBatch,
+    "position_only": PositionActionBatch,
+    "dual_arm": DualArmBatch,
+    "mobile": MobileBatch,
+    "dynamic": ActionBatch,
+}
+
+
 def episode_tools(
     toolkit: RLToolkit | None,
     environment: str,
@@ -404,21 +411,15 @@ def episode_tools(
     perception: RecordedPerception | None = None,
 ) -> list[Tool]:
     """Build the centimetre-normalized tool declarations for ``environment``."""
+    spec = get_env_spec(environment)
     owner = RecordedPerception if perception is None else perception
     profile = getattr(primitive_owner(environment), "tool_profile", None)
     if profile is not None:
         batch, camera_groups = profile(toolkit, perception)
     else:
-        batch_type = {
-            "libero": ActionBatch,
-            "metaworld": PositionActionBatch,
-            "robocasa": MobileBatch,
-            "robotwin": DualArmBatch,
-            "robodojo": DualArmBatch,
-            "robolab": ActionBatch,
-        }[environment]
+        batch_type = _ACTION_BATCH_BY_KIND[spec.action_kind]
         batch = batch_type(toolkit).execute_actions
-        camera_groups = (CAMERAS[environment],) * 3
+        camera_groups = (spec.cameras,) * 3
     schema = batch.input_schema
     schema["properties"]["actions"]["maxItems"] = max_actions
     batch = replace(
@@ -431,7 +432,7 @@ def episode_tools(
     )
     declarations = [(decl, cameras) for decl, cameras in perception_tools if cameras]
     return [
-        model_tool(strict_tool(coordinate_definition(decl), cameras=cameras))
+        publish_tool_schema(decl, cameras=cameras)
         for decl, cameras in (*declarations, (batch, camera_groups[0]))
     ]
 
@@ -472,6 +473,7 @@ class RLToolkit(Toolkit):
         include_jaw_mm: bool = False,
     ) -> None:
         self.environment = environment
+        self._env_spec = get_env_spec(environment)
         self.reasoning = reasoning
         self.max_actions_per_call = max_actions_per_call
         resolved_image_size = (
@@ -501,9 +503,9 @@ class RLToolkit(Toolkit):
             **runtime_kwargs,
         )
         if resolved_image_size is not None and (
-            environment == "robolab"
+            self._env_spec.resize_policy == "always"
             or (
-                environment in {"libero", "robocasa", "metaworld", "maniskill"}
+                self._env_spec.resize_policy == "non_native"
                 and resolved_image_size != NATIVE_SIZE
             )
         ):
@@ -526,8 +528,12 @@ class RLToolkit(Toolkit):
         """Register no filesystem tools; rollouts use only robot tools."""
 
     def frame_version(self, *, refresh: bool = False) -> int:
-        if refresh and self.environment == "robocasa":
-            self._primitives._refresh_coordinates()  # type: ignore[attr-defined]
+        if refresh and self._env_spec.refresh_coords_before_action:
+            refresh_fn = getattr(self._primitives, "refresh_coordinates", None)
+            if callable(refresh_fn):
+                refresh_fn()
+            elif hasattr(self._primitives, "_refresh_coordinates"):
+                self._primitives._refresh_coordinates()  # type: ignore[attr-defined]
         return getattr(getattr(self._primitives, "coordinates", None), "version", 0)
 
     def _model_feedback(self, result: ToolResult) -> ToolResult:
@@ -543,16 +549,8 @@ class RLToolkit(Toolkit):
         return result
 
     def _robot_state(self) -> dict[str, Any]:
-        if self.environment == "libero":
-            env = self._primitives.env
-            state: dict[str, Any] = {
-                **self._primitives.measure().state(),  # type: ignore[attr-defined]
-                "terminated": bool(env.terminated),
-                "truncated": bool(env.truncated),
-            }
-        else:
-            raw_state = self._primitives.robot_state()
-            state = {**raw_state, **self._primitives.terminal_flags(raw_state)}
+        raw_state = self._primitives.model_robot_state()
+        state = {**raw_state, **self._primitives.terminal_flags(raw_state)}
         if self.include_jaw_mm:
             jaw_fn = getattr(self._primitives, "jaw_mm", None)
             if callable(jaw_fn):
@@ -677,7 +675,7 @@ class RLToolkit(Toolkit):
             data = {"status": result["status"]}
             if "reason" in result:
                 data["reason"] = result["reason"]
-        if self.environment != "libero":
+        if self._env_spec.merge_action_result_fields:
             data.update(result)
         for key in (
             "position_error_m",

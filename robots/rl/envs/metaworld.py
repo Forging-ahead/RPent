@@ -486,8 +486,7 @@ class MetaWorldRLPrimitives(RecordedPerception):
             )
         return ToolResult(data=data)
 
-    @tool
-    def move_to(self, xyz: Vector3) -> ToolResult:
+    def move_to(self, xyz: list[float]) -> ToolResult:
         """Move the finger-pad midpoint to an absolute xyz target."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
@@ -496,10 +495,7 @@ class MetaWorldRLPrimitives(RecordedPerception):
         )
         return self._action_result(state, "max_steps")
 
-    @tool
-    def set_gripper(
-        self, opening: Annotated[float, Field(ge=0.0, le=1.0)]
-    ) -> ToolResult:
+    def set_gripper(self, opening: float) -> ToolResult:
         """Servo the gripper to a normalized opening."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})

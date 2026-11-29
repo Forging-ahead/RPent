@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import resource
 import signal
 import subprocess
 import sys
@@ -29,6 +28,7 @@ from typing import Any
 import httpx
 import yaml
 
+from robots.rl.server import _raise_nofile_limit
 from rpent.utils.logging import get_logger
 from rpent.utils.rpc import make_rpc_client, wait_for_ready
 
@@ -58,6 +58,33 @@ def _spawn(
     return proc
 
 
+def _terminate_proc(proc: subprocess.Popen, timeout_s: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _probe_http_health(url: str, timeout_s: float = 2.0) -> dict[str, Any] | None:
+    try:
+        resp = httpx.get(f"{url}/health", timeout=timeout_s, trust_env=False)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
 def _wait_http_health(
     url: str, proc: subprocess.Popen, timeout_s: float = 600.0
 ) -> dict[str, Any]:
@@ -67,36 +94,91 @@ def _wait_http_health(
             raise RuntimeError(
                 f"Service exited early with code {proc.returncode} ({url})"
             )
-        try:
-            resp = httpx.get(f"{url}/health", timeout=10.0, trust_env=False)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception:
-            pass
+        status = _probe_http_health(url, timeout_s=10.0)
+        if status is not None:
+            return status
         time.sleep(1.0)
+    _terminate_proc(proc)
     raise TimeoutError(f"Timed out waiting for {url}/health")
 
 
-def _raise_nofile_limit(target: int = 1048576) -> None:
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        desired = target if hard == resource.RLIM_INFINITY else min(target, hard)
-        if soft < desired:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
-    except (OSError, ValueError):
-        pass
+def _build_sim_cmd(
+    sim_name: str,
+    sim_cfg: dict[str, Any],
+    *,
+    default_host: str,
+    sam3_pool_url: str | None,
+    log_dir: Path,
+) -> tuple[list[str], str]:
+    sim_host = str(sim_cfg.get("host", default_host))
+    port = int(sim_cfg["port"])
+    sim_py = str(sim_cfg.get("python", sys.executable))
+    endpoint = sim_cfg.get("sam3_endpoint", sam3_pool_url)
+    cmd = [
+        sim_py,
+        "-m",
+        "robots.rl.server",
+        "serve",
+        "--env",
+        sim_name,
+        "--host",
+        sim_host,
+        "--port",
+        str(port),
+        "--workers",
+        str(int(sim_cfg["workers"])),
+        "--sim-python",
+        sim_py,
+        "--sam3-timeout-s",
+        str(float(sim_cfg.get("sam3_timeout_s", 120.0))),
+        "--max-episodes-per-worker",
+        str(int(sim_cfg.get("max_episodes_per_worker", 30))),
+        "--max-concurrent-spawns",
+        str(int(sim_cfg.get("max_concurrent_spawns", 16))),
+        "--log-dir",
+        str(log_dir / sim_name),
+    ]
+    if endpoint:
+        cmd.extend(["--sam3-endpoint", str(endpoint)])
+    if sim_cfg.get("sleepable"):
+        cmd.append("--sleepable")
+    if sim_cfg.get("gpus"):
+        cmd.extend(["--gpus", *(str(g) for g in sim_cfg["gpus"])])
+    if sim_cfg.get("assets_path"):
+        cmd.extend(["--assets-path", str(sim_cfg["assets_path"])])
+    if sim_cfg.get("libero_type"):
+        cmd.extend(["--libero-type", str(sim_cfg["libero_type"])])
+    for yaml_key, flag in (
+        ("min_free_vram_gb", "--min-free-vram-gb"),
+        ("open_est_vram_gb", "--open-est-vram-gb"),
+        ("open_vram_wait_timeout_s", "--open-vram-wait-timeout-s"),
+        ("open_oom_retries", "--open-oom-retries"),
+        ("open_oom_backoff_s", "--open-oom-backoff-s"),
+    ):
+        if sim_cfg.get(yaml_key) is not None:
+            cmd.extend([flag, str(sim_cfg[yaml_key])])
+    health_host = "127.0.0.1" if sim_host == "0.0.0.0" else sim_host
+    return cmd, f"http://{health_host}:{port}"
 
 
 def main() -> None:
     _raise_nofile_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument(
+        "--only",
+        default=None,
+        help="Optional comma-separated subset of simulators from YAML to launch",
+    )
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text())
     log_dir = Path(cfg["log_dir"])
     host = cfg.get("host", "127.0.0.1")
     common_env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+    only_sims: set[str] | None = (
+        {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
+    )
     procs: list[tuple[str, subprocess.Popen]] = []
 
     def _shutdown(exit_code: int = 0) -> None:
@@ -187,7 +269,8 @@ def main() -> None:
             procs.append(
                 ("sam3_pool", _spawn("sam3_pool", pool_cmd, log_dir, common_env))
             )
-            client = make_rpc_client(sam3_pool_url)
+            health_sam3_host = "127.0.0.1" if sam3_host == "0.0.0.0" else sam3_host
+            client = make_rpc_client(f"http://{health_sam3_host}:{pool_port}")
             wait_for_ready(client, timeout_s=60.0)
             client.close()
             logger.info(
@@ -197,58 +280,27 @@ def main() -> None:
             )
 
         # 2. Start warm simulator pools (optional on router-only nodes)
-        # Track respawn metadata so a single crashed simulator pool auto-recovers
-        # instead of tearing down all other healthy simulators on the node.
         sim_specs: dict[str, tuple[list[str], dict[str, str], str]] = {}
         sim_procs: list[tuple[str, str, subprocess.Popen]] = []
         for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
-            sim_host = sim_cfg.get("host", host)
-            port = int(sim_cfg["port"])
-            sim_py = str(sim_cfg.get("python", sys.executable))
+            if only_sims is not None and sim_name not in only_sims:
+                continue
             sim_env = {
                 **common_env,
                 **{str(k): str(v) for k, v in (sim_cfg.get("env") or {}).items()},
             }
-            endpoint = sim_cfg.get("sam3_endpoint", sam3_pool_url)
-            cmd = [
-                sim_py,
-                "-m",
-                "robots.rl.server",
-                "serve",
-                "--env",
+            cmd, url = _build_sim_cmd(
                 sim_name,
-                "--host",
-                sim_host,
-                "--port",
-                str(port),
-                "--workers",
-                str(int(sim_cfg["workers"])),
-                "--sim-python",
-                sim_py,
-                "--sam3-timeout-s",
-                str(float(sim_cfg.get("sam3_timeout_s", 120.0))),
-                "--max-episodes-per-worker",
-                str(int(sim_cfg.get("max_episodes_per_worker", 30))),
-                "--max-concurrent-spawns",
-                str(int(sim_cfg.get("max_concurrent_spawns", 16))),
-                "--log-dir",
-                str(log_dir / sim_name),
-            ]
-            if endpoint:
-                cmd.extend(["--sam3-endpoint", str(endpoint)])
-            if sim_cfg.get("sleepable"):
-                cmd.append("--sleepable")
-            if sim_cfg.get("gpus"):
-                cmd.extend(["--gpus", *(str(g) for g in sim_cfg["gpus"])])
-            if sim_cfg.get("assets_path"):
-                cmd.extend(["--assets-path", str(sim_cfg["assets_path"])])
-            if sim_cfg.get("libero_type"):
-                cmd.extend(["--libero-type", str(sim_cfg["libero_type"])])
+                sim_cfg,
+                default_host=host,
+                sam3_pool_url=sam3_pool_url,
+                log_dir=log_dir,
+            )
             svc_name = f"pool_{sim_name}"
             proc = _spawn(svc_name, cmd, log_dir, sim_env)
             procs.append((svc_name, proc))
-            sim_specs[svc_name] = (cmd, sim_env, f"http://{sim_host}:{port}")
-            sim_procs.append((sim_name, f"http://{sim_host}:{port}", proc))
+            sim_specs[svc_name] = (cmd, sim_env, url)
+            sim_procs.append((sim_name, url, proc))
 
         for sim_name, url, proc in sim_procs:
             status = _wait_http_health(url, proc, timeout_s=600.0)
@@ -257,6 +309,8 @@ def main() -> None:
         # 3. Start multi-host SimPoolRouter frontends (optional)
         router_procs: list[tuple[str, str, subprocess.Popen]] = []
         for router_name, router_cfg in (cfg.get("routers") or {}).items():
+            if only_sims is not None and router_name not in only_sims:
+                continue
             router_host = router_cfg.get("host", host)
             port = int(router_cfg["port"])
             router_py = str(router_cfg.get("python", sys.executable))
@@ -280,9 +334,14 @@ def main() -> None:
                 "--backends",
                 *(str(b) for b in router_cfg["backends"]),
             ]
+            if router_cfg.get("failover_cooldown_s") is not None:
+                cmd.extend(
+                    ["--failover-cooldown-s", str(router_cfg["failover_cooldown_s"])]
+                )
             proc = _spawn(f"router_{router_name}", cmd, log_dir, router_env)
             procs.append((f"router_{router_name}", proc))
-            router_procs.append((router_name, f"http://{router_host}:{port}", proc))
+            health_host = "127.0.0.1" if router_host == "0.0.0.0" else router_host
+            router_procs.append((router_name, f"http://{health_host}:{port}", proc))
 
         for router_name, url, proc in router_procs:
             status = _wait_http_health(url, proc, timeout_s=120.0)
@@ -290,14 +349,59 @@ def main() -> None:
 
         logger.info("ALL SERVICES READY. Monitoring child processes...")
         restart_history: dict[str, list[float]] = {}
+        # Non-blocking restart state machine: never stalls supervision of sibling pools.
+        pending_restarts: dict[str, dict[str, Any]] = {}
         max_restarts_window = 10
         window_s = 1800.0
+        health_timeout_s = 600.0
+
         while True:
+            now = time.monotonic()
+
+            # Advance any in-flight simulator restarts without blocking the supervisor loop.
+            for name in list(pending_restarts):
+                st = pending_restarts[name]
+                if st["phase"] == "backoff":
+                    if now >= st["start_at"]:
+                        cmd, sim_env, url = sim_specs[name]
+                        new_proc = _spawn(name, cmd, log_dir, sim_env)
+                        procs[st["idx"]] = (name, new_proc)
+                        st["phase"] = "health"
+                        st["proc"] = new_proc
+                        st["deadline"] = now + health_timeout_s
+                elif st["phase"] == "health":
+                    proc = st["proc"]
+                    if proc.poll() is not None:
+                        logger.error(
+                            "Restarted %s exited before becoming healthy (code=%s)",
+                            name,
+                            proc.returncode,
+                        )
+                        pending_restarts.pop(name, None)
+                        continue
+                    status = _probe_http_health(st["url"], timeout_s=2.0)
+                    if status is not None:
+                        logger.info(
+                            "Restarted %s ready at %s: %s", name, st["url"], status
+                        )
+                        pending_restarts.pop(name, None)
+                    elif now >= st["deadline"]:
+                        logger.error(
+                            "Restarted %s timed out waiting for %s/health after %.0fs; "
+                            "killing hung process to retry cleanly",
+                            name,
+                            st["url"],
+                            health_timeout_s,
+                        )
+                        _terminate_proc(proc)
+                        pending_restarts.pop(name, None)
+
             for idx, (name, proc) in enumerate(list(procs)):
+                if name in pending_restarts:
+                    continue
                 code = proc.poll()
                 if code is not None:
                     if name in sim_specs:
-                        now = time.monotonic()
                         hist = [
                             ts
                             for ts in restart_history.get(name, [])
@@ -311,10 +415,10 @@ def main() -> None:
                         backoff_s = min(60.0, 2.0 * (2 ** min(len(hist), 5)))
                         hist.append(now)
                         restart_history[name] = hist
-                        cmd, sim_env, url = sim_specs[name]
+                        _, _, url = sim_specs[name]
                         logger.error(
-                            "Simulator pool %s exited with code %s; restarting in %.1fs "
-                            "(attempt %d/%d in %ds window) without tearing down healthy pools",
+                            "Simulator pool %s exited with code %s; scheduling restart in %.1fs "
+                            "(attempt %d/%d in %ds window) without blocking healthy pools",
                             name,
                             code,
                             backoff_s,
@@ -322,14 +426,12 @@ def main() -> None:
                             max_restarts_window,
                             int(window_s),
                         )
-                        time.sleep(backoff_s)
-                        new_proc = _spawn(name, cmd, log_dir, sim_env)
-                        procs[idx] = (name, new_proc)
-                        try:
-                            status = _wait_http_health(url, new_proc, timeout_s=600.0)
-                            logger.info("Restarted %s ready at %s: %s", name, url, status)
-                        except Exception:
-                            logger.exception("Restarted %s failed health check", name)
+                        pending_restarts[name] = {
+                            "phase": "backoff",
+                            "idx": idx,
+                            "start_at": now + backoff_s,
+                            "url": url,
+                        }
                     else:
                         raise RuntimeError(
                             f"Service {name} exited unexpectedly with code {code}"

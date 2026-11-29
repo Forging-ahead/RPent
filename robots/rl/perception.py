@@ -132,6 +132,34 @@ class RecordedPerception:
     def robot_state(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def model_robot_state(self) -> dict[str, Any]:
+        """Return robot state exposed to the VLM (defaults to ``robot_state()``)."""
+        return self.robot_state()
+
+    def refresh_coordinates(self) -> None:
+        """Refresh dynamic base/mount coordinates before an action (no-op for fixed bases)."""
+
+    def _record_infrastructure_error(
+        self, error: Exception, *, execution_uncertain: bool
+    ) -> None:
+        """Latch a simulator runtime failure and write ``infrastructure_error.json``."""
+        self.infrastructure_error = {
+            "stop_reason": "runtime_failure",
+            "error": f"{type(error).__name__}: {error}",
+            "execution_uncertain": execution_uncertain,
+        }
+        self._save_artifact(
+            "infrastructure_error.json", self.infrastructure_error, step=None
+        )
+
+    def _aspect_display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
+        """Scale ``native_shape`` so its longest edge fits ``self.display_size``."""
+        if self.display_size is None or max(native_shape) <= self.display_size:
+            return native_shape
+        height, width = native_shape
+        scale = self.display_size / max(native_shape)
+        return max(1, round(height * scale)), max(1, round(width * scale))
+
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         raise NotImplementedError
 
@@ -194,7 +222,7 @@ class RecordedPerception:
             if self.defer_unrecorded_capture and not self.record_artifacts
             else self._capture_views(state)
         )
-        if self.record_artifacts:
+        if self.record_artifacts and self.cameras:
             self.frames.append(captures[self.cameras[0]].annotated_rgb)
 
         self._steps.append(

@@ -12,39 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Flat simulator adapters sharing RecordedPerception."""
+"""Simulator adapters for the unified RPent RL layer."""
 
-from __future__ import annotations
+from robots.rl.envs.registry import (
+    CAMERAS,
+    DEFAULT_IMAGE_SIZE,
+    DEFAULT_VRAM_POLICY_GB,
+    ENV_SPECS,
+    EnvSpec,
+    WorkerBackend,
+    all_env_names,
+    get_env_spec,
+    primitive_owner,
+    register_env,
+)
 
-
-def primitive_owner(environment: str):
-    """Return the primitive adapter class for ``environment``."""
-    if environment == "maniskill":
-        from robots.rl.envs.maniskill import ManiSkillRLPrimitives
-
-        return ManiSkillRLPrimitives
-    if environment == "metaworld":
-        from robots.rl.envs.metaworld import MetaWorldRLPrimitives
-
-        return MetaWorldRLPrimitives
-    if environment == "libero":
-        from robots.rl.envs.libero import LiberoRLPrimitives
-
-        return LiberoRLPrimitives
-    if environment == "robotwin":
-        from robots.rl.envs.robotwin import RoboTwinRLPrimitives
-
-        return RoboTwinRLPrimitives
-    if environment == "robocasa":
-        from robots.rl.envs.robocasa import RoboCasaRLPrimitives
-
-        return RoboCasaRLPrimitives
-    if environment == "robodojo":
-        from robots.rl.envs.robodojo import RoboDojoRLPrimitives
-
-        return RoboDojoRLPrimitives
-    if environment == "robolab":
-        from robots.rl.envs.robolab import RoboLabRLPrimitives
-
-        return RoboLabRLPrimitives
-    raise ValueError(f"Unsupported episode environment: {environment}")
+__all__ = [
+    "CAMERAS",
+    "DEFAULT_IMAGE_SIZE",
+    "DEFAULT_VRAM_POLICY_GB",
+    "ENV_SPECS",
+    "EnvSpec",
+    "WorkerBackend",
+    "all_env_names",
+    "get_env_spec",
+    "primitive_owner",
+    "register_env",
+]

@@ -25,28 +25,13 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ConfigDict, create_model
 
+from robots.rl.envs.registry import CAMERAS, DEFAULT_IMAGE_SIZE
+from robots.rl.protocol.validation import argument_hint, validate_relations
+
 if TYPE_CHECKING:
     from rpent.tools import Tool
 
 EPISODE_CONTRACT_VERSION = 3
-CAMERAS: dict[str, tuple[str, ...]] = {
-    "libero": ("agentview", "wrist"),
-    "maniskill": ("base_camera",),
-    "metaworld": ("corner2", "gripperPOV"),
-    "robocasa": ("agentview", "agentview_right", "wrist"),
-    "robotwin": ("head", "left_wrist", "right_wrist"),
-    "robodojo": ("cam_head", "cam_left_wrist", "cam_right_wrist"),
-    "robolab": ("over_shoulder_left_camera", "wrist_cam"),
-}
-DEFAULT_IMAGE_SIZE: dict[str, int | None] = {
-    "libero": 512,
-    "maniskill": 512,
-    "robocasa": 512,
-    "metaworld": 512,
-    "robolab": 768,  # 1280x720 -> 768x432 (exact 16:9 between 1024x576 and 512x288)
-    "robotwin": None,  # keeps native 320x240
-    "robodojo": None,  # keeps native 640x480
-}
 
 
 def default_image_size(environment: str) -> int | None:
@@ -116,9 +101,10 @@ class Centimeters:
                 result[output_key] = self.payload(item, to_model=to_model)
         return result
 
-    def description(self, text: str) -> str:
+    def description(self, text: str, *, strip_examples: bool = True) -> str:
         text = re.sub(r"\b([a-zA-Z_][a-zA-Z_0-9]*)_m\b", r"\1_cm", text)
-        text = re.sub(r"\s*Example:.*", "", text, flags=re.S)
+        if strip_examples:
+            text = re.sub(r"\s*Example:.*", "", text, flags=re.S)
         text = re.sub(
             r"(?<![\w.])([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:metres?|meters?|m)(?=/s|\b)",
             lambda match: f"{float(match[1]) * 100:g} cm",
@@ -353,48 +339,29 @@ def coordinate_definition(declaration: Tool) -> Tool:
     )
 
 
-def validate_relations(name: str, arguments: dict[str, Any]) -> None:
-    """Check value-dependent constraints that JSON Schema cannot express."""
-    box = arguments.get("box")
-    if box is not None:
-        if len(box) < 4:
-            raise ValueError("box must have 4 elements [row_min, col_min, row_max, col_max]")
-        if box[0] >= box[2] or box[1] >= box[3]:
-            raise ValueError("box must have row_min < row_max and col_min < col_max")
-    z_key = "z_range_cm" if "z_range_cm" in arguments else "z_range_m"
-    z = arguments.get("z_range_m", arguments.get("z_range_cm"))
-    if z is not None:
-        if len(z) < 2:
-            raise ValueError(f"{z_key} must have 2 elements [low, high]")
-        if z[0] > z[1]:
-            raise ValueError(f"{z_key} must be [low,high] with low <= high")
+def publish_tool_schema(
+    declaration: Tool, *, cameras: tuple[str, ...] = ()
+) -> Tool:
+    """Apply the canonical RPent schema pipeline (general frame -> strict -> cm).
+
+    Ordering is load-bearing: ``strict_tool`` injects ``z_range_m`` nullability
+    into ``back_project`` before ``model_tool`` translates ``_m`` to ``_cm``.
+    """
+    return model_tool(strict_tool(coordinate_definition(declaration), cameras=cameras))
 
 
-def argument_hint(name: str, environment: str = "libero") -> str:
-    """Short actionable model feedback on invalid tool arguments."""
-    if environment == "maniskill" and name == "execute_actions":
-        return "Use the declared actions for this robot. Set observe to none, all, or a declared camera."
-    if environment == "metaworld" and name in {
-        "execute_actions",
-        "move_to",
-        "set_gripper",
-    }:
-        return "Use move_to with xyz only (fixed wrist orientation) or set_gripper with opening 0..1 in execute_actions; optional observe must be none, all, or a declared camera."
-    if environment in {"robotwin", "robodojo"} and name in {
-        "execute_actions",
-        "move_to",
-        "set_gripper",
-    }:
-        return "Follow the declared native action fields and orientation convention; include the selected arm where required and use none, all, or a declared camera for observe."
-    if environment == "robocasa" and name in {"move_to", "set_gripper"}:
-        return (
-            "Follow the declared move_to/set_gripper fields and orientation convention."
-        )
-    return {
-        "segment": "Supply exactly one non-empty prompt or point [row,col]; follow the tool's camera/step requirements.",
-        "back_project": "Supply exactly one pixel, box or mask_id; pixel/box must match the displayed camera and frame.",
-        "move_to": "Supply xyz, orientation_rpy, or both as three finite numbers.",
-        "move_base": "Supply bounded local velocities vx/vy/yaw_rate and duration_s within the declared limits.",
-        "move_lift": "Supply delta_cm within +/-25 and duration_s within 0.1..5.",
-        "execute_actions": "Supply a non-empty actions list within K; each item must be move_to with a target or set_gripper with opening 0..1, and optional observe must be none, all, or a declared camera.",
-    }.get(name, "Follow the declared required fields and value ranges.")
+__all__ = [
+    "CAMERAS",
+    "CENTIMETERS",
+    "Centimeters",
+    "DEFAULT_IMAGE_SIZE",
+    "EPISODE_CONTRACT_VERSION",
+    "argument_hint",
+    "complete_schema_alternatives",
+    "coordinate_definition",
+    "default_image_size",
+    "model_tool",
+    "publish_tool_schema",
+    "strict_tool",
+    "validate_relations",
+]

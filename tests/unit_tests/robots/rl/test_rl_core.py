@@ -78,7 +78,7 @@ def test_geometry_backproject_and_png():
     assert count_image_tokens(png) > 0
     resized = encode_png(rgb, size=64)
     assert resized[:8] == b"\x89PNG\r\n\x1a\n"
-    assert count_image_tokens(resized) == 4
+    assert count_image_tokens(resized) == 64
     assert map_pixel([32, 32], (64, 64), (128, 128)) == [65, 65]
     assert map_box([16, 16, 48, 48], (64, 64), (128, 128)) == [32, 32, 96, 96]
 
@@ -854,7 +854,7 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
         detect_provider(
             "auto",
             model_name="deepseek-v4.1-flash",
-            model_urls=["http://172.27.116.194:18080/maas/v1"],
+            model_urls=["http://proxy.internal:18080/maas/v1"],
             api_key="dummy",
         )
         == "openai"
@@ -1028,7 +1028,8 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
                 client=client,
             )
 
-    outcome = asyncio.run(_run())
+    outcome, final_url = asyncio.run(_run())
+    assert final_url == "http://mock/v1"
     assert outcome["success"] is True
     assert outcome["turns"] == 2
     assert llm_calls["n"] == 3  # 1x 429 retry + 2 turns
@@ -1057,7 +1058,7 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
     assert ms_sample["messages"][-1]["role"] == "tool_call"
     assert ms_sample["messages"][2] == {
         "role": "assistant",
-        "content": "<think>\nMove toward target first.\n</think>\n",
+        "content": "<think>\nMove toward target first.\n</think>\n\n",
     }
     assert ms_sample["messages"][4]["role"] == "tool_response"
     assert ms_sample["messages"][5]["role"] == "user"
@@ -1084,3 +1085,230 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
     assert parsed_ctx.input_tokens == 55052
     assert parsed_ctx.max_context_tokens == 65536
     assert _parse_context_length_error('{"message":"invalid json"}') is None
+
+
+def test_rollout_failover_slot_release_forced_compaction_and_terminated(tmp_path):
+    """Verify EndpointPool failover leak fix, Stage-2 force=True compaction, and ManiSkill terminated."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from robots.rl.conversation import CompactionConfig, EpisodeConversation
+    from robots.rl.rollout import EndpointPool, _post_llm_with_retry, run_episode
+    from robots.rl.sft_export import convert_trajectory_to_samples
+
+    # 1) EndpointPool failover followed by exception updates active_url_holder so release() never leaks.
+    pool = EndpointPool(["http://ep-a/v1", "http://ep-b/v1"])
+    chosen = pool.acquire()
+    other = "http://ep-b/v1" if chosen == "http://ep-a/v1" else "http://ep-a/v1"
+    holder = [chosen]
+
+    def _always_503(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, headers={"Retry-After": "0.01"}, text="busy")
+
+    async def _run_failover_err():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_always_503)
+        ) as client:
+            try:
+                await _post_llm_with_retry(
+                    client,
+                    model_url=chosen,
+                    endpoint_pool=pool,
+                    payload={"model": "m", "messages": []},
+                    headers={},
+                    max_retries=1,
+                    active_url_holder=holder,
+                )
+            except httpx.HTTPStatusError:
+                pass
+            finally:
+                pool.release(holder[0])
+
+    asyncio.run(_run_failover_err())
+    assert holder[0] == other
+    assert pool._inflight == {"http://ep-a/v1": 0, "http://ep-b/v1": 0}
+
+    # 2) Stage-2 forced compaction works even when strategy="base" and max_messages isn't exceeded.
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="{}",
+        tools=[],
+        environment="libero",
+        compaction=CompactionConfig(
+            strategy="base", max_messages=100, keep_messages=2, max_tokens=None, context_window=None
+        ),
+    )
+    for i in range(4):
+        conv.append_assistant(
+            content=None,
+            reasoning_content=f"step {i}",
+            tool_calls=[
+                {"id": f"c{i}", "type": "function", "function": {"name": "view_env", "arguments": "{}"}}
+            ],
+        )
+        conv.append_tool_result(tool_name="view_env", tool_call_id=f"c{i}", text="{}")
+    assert conv.maybe_compact(current_tokens=999999, force=False) is False
+    assert conv.maybe_compact(current_tokens=999999, force=True) is True
+    assert len(conv.messages) < 9
+
+    # 3) ManiSkill failure termination (done=True, success=False, truncated=False) => "terminated".
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "execute_actions",
+                "description": "Execute actions",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"actions": {"type": "array"}},
+                    "required": ["actions"],
+                },
+            },
+        }
+    ]
+
+    def _maniskill_fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions/open":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "ms-1",
+                    "environment": "maniskill",
+                    "system_prompt": "SYS",
+                    "user_message": "TASK",
+                    "initial_observation": '{"step": 0}',
+                    "tools": tools,
+                    "images_b64": [],
+                    "done": False,
+                    "success": False,
+                    "truncated": False,
+                },
+            )
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "reasoning_content": "Move toward object",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_0",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "execute_actions",
+                                            "arguments": '{"actions": [{"action": "move_to"}]}',
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                },
+            )
+        if request.url.path == "/sessions/ms-1/execute":
+            return httpx.Response(
+                200,
+                json={
+                    "text": '{"step": 5, "terminated": true}',
+                    "done": True,
+                    "success": False,
+                    "truncated": False,
+                    "images_b64": [],
+                },
+            )
+        if request.url.path == "/sessions/ms-1/close":
+            return httpx.Response(200, json={"ok": True})
+        raise AssertionError(request.url.path)
+
+    async def _run_ms():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_maniskill_fail_handler)
+        ) as client:
+            return await run_episode(
+                model_url="http://mock/v1",
+                model_name="Qwen3.8-27B",
+                sim_url="http://sim",
+                task={"environment": "maniskill", "task_name": "PickCube-v1", "seed": 0},
+                output_dir=tmp_path / "ms_fail",
+                client=client,
+            )
+
+    ms_out, _ = asyncio.run(_run_ms())
+    assert ms_out["success"] is False
+    assert ms_out["truncated"] is False
+    assert ms_out["termination_reason"] == "terminated"
+
+    # 4) CleanChain rejects media-tag contamination identically for ms_swift and qwen_hf.
+    dirty_traj = {
+        "schema_version": 3,
+        "environment": "libero",
+        "outcome": {"success": True, "turns": 1, "termination_reason": "success"},
+        "tools": tools,
+        "images": {},
+        "chains": [
+            {
+                "chain_id": 0,
+                "prefix_wire_count": 2,
+                "messages": [
+                    {"role": "system", "content": "SYS"},
+                    {"role": "user", "content": "Look at literal <image> tag in prompt"},
+                    {
+                        "role": "assistant",
+                        "content": "ok",
+                        "reasoning_content": "plan",
+                    },
+                ],
+            }
+        ],
+    }
+    ms_rows, ms_drops = convert_trajectory_to_samples(
+        dirty_traj, traj_dir=tmp_path, export_format="ms_swift"
+    )
+    hf_rows, hf_drops = convert_trajectory_to_samples(
+        dirty_traj, traj_dir=tmp_path, export_format="qwen_hf"
+    )
+    assert ms_rows == [] and hf_rows == []
+    assert dict(ms_drops) == dict(hf_drops) == {"user_media_tag_contamination:<image>": 1}
+
+
+def test_stage_shm_rewrite_staged_venv(tmp_path):
+    from tools.rl.stage_shm import rewrite_staged_venv
+
+    stage_root = tmp_path / "shm_stage"
+    py_home = stage_root / "envs" / ".python"
+    (py_home / "bin").mkdir(parents=True)
+    (py_home / "bin" / "python3.11").write_text("#!/bin/sh\n")
+
+    venv = stage_root / "envs" / "robolab"
+    site = venv / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(
+        "home = /old/root/envs/.python/bin\nbase-prefix = /old/root/envs/.python\n"
+    )
+    (site / "__editable__.rpent-0.1.0.pth").write_text("import __editable___rpent\n")
+    (site / "rlinf-source.pth").write_text("/old/root/RLinf\n")
+    (venv / "bin" / "pytest").write_text("#!/old/root/envs/robolab/bin/python\nprint(1)\n")
+
+    rewritten = rewrite_staged_venv(
+        venv,
+        stage_root=stage_root,
+        staged_python_home=py_home,
+        staged_rpent=stage_root / "RPent",
+        staged_rlinf=stage_root / "RLinf",
+        old_roots=["/old/root"],
+    )
+    assert len(rewritten) == 4
+    assert str(py_home) in (venv / "pyvenv.cfg").read_text()
+    assert (site / "__editable__.rpent-0.1.0.pth").read_text().strip() == str(stage_root / "RPent")
+    assert (site / "rlinf-source.pth").read_text().strip() == str(stage_root / "RLinf")
+    assert (venv / "bin" / "pytest").read_text().startswith(f"#!{venv}/bin/python\n")

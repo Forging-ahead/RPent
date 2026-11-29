@@ -16,20 +16,23 @@
 
 from __future__ import annotations
 
-import itertools
-from typing import Annotated, Any
+from typing import Any
 
 import numpy as np
-from pydantic import Field
 from scipy.spatial.transform import Rotation
 
-from robots.rl.envs.libero import ControlConfig, Measurement, _clip_norm, _stalled
+from robots.rl.envs.servo import (
+    CartesianServoMixin,
+    ControlConfig,
+    Measurement,
+    _clip_norm,
+)
 from robots.rl.geometry import Coordinates, grasp_axes
 from robots.rl.perception import RecordedPerception
-from rpent.tools import ToolResult, tool
+from rpent.tools import ToolResult
 
 
-class RoboCasaRLPrimitives(RecordedPerception):
+class RoboCasaRLPrimitives(CartesianServoMixin, RecordedPerception):
     """Dynamic mounting coordinates with native grip_site, mobile base, and lift."""
 
     cameras = ("agentview", "agentview_right", "wrist")
@@ -94,13 +97,8 @@ class RoboCasaRLPrimitives(RecordedPerception):
             native.opening,
         )
 
-    def measure(self) -> Measurement:
-        native = self._measure_native()
-        return Measurement(
-            self.coordinates.points(native.xyz),
-            self.coordinates.orientation(native.rotation @ self.tool_rotation),
-            native.opening,
-        )
+    def refresh_coordinates(self) -> None:
+        self._refresh_coordinates()
 
     def _coordinates_metadata(self) -> dict[str, Any]:
         metadata = {
@@ -213,113 +211,22 @@ class RoboCasaRLPrimitives(RecordedPerception):
         action[3:6] = _clip_norm(angle, self._config.rotation_step_rad)
         return action, float(np.linalg.norm(position)), float(np.linalg.norm(angle))
 
-    @tool
     def move_to(
         self,
-        xyz: Annotated[list[float], Field(min_length=3, max_length=3)] | None = None,
-        orientation_rpy: Annotated[list[float], Field(min_length=3, max_length=3)]
-        | None = None,
+        xyz: list[float] | None = None,
+        orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
         """Servo the grip_site toward an absolute world pose, without collision avoidance."""
-        if self.ended:
-            return ToolResult(data={"error": "episode_ended"})
-        if xyz is None and orientation_rpy is None:
-            return ToolResult(data={"error": "Supply xyz, orientation_rpy, or both."})
-        start = self.measure()
-        target = self.coordinates.world_position(
-            start.xyz if xyz is None else np.asarray(xyz, dtype=np.float64)
-        )
-        goal = (
-            self.coordinates.world_orientation(start.rotation)
-            if orientation_rpy is None
-            else self.coordinates.world_orientation(
-                Rotation.from_euler("xyz", orientation_rpy).as_matrix()
-            )
-        ) @ self.tool_rotation.T
-        config = self._config
-        errors: list[tuple[float, float]] = []
-        reason = None
-        previous = self._measure_native()
-        for steps in itertools.count():
-            current = self._measure_native()
-            action, distance, angle = self._pose_action(current, target, goal)
-            errors.append((distance, angle))
-            settled = (
-                np.linalg.norm(current.xyz - previous.xyz) < config.settle_speed_m
-                and Rotation.from_matrix(
-                    current.rotation @ previous.rotation.T
-                ).magnitude()
-                < config.settle_speed_rad
-            )
-            previous = current
-            within = (
-                distance < config.position_tolerance_m
-                and angle < config.rotation_tolerance_rad
-            )
-            stalled = _stalled(errors, config)
-            if within and (settled or stalled or steps >= config.max_motion_steps):
-                break
-            if self.ended:
-                reason = self._ended_reason()
-            elif steps >= config.max_motion_steps:
-                reason = "max_steps"
-            elif stalled:
-                reason = "stalled"
-            if reason is not None:
-                break
-            self._step(action)
-        return ToolResult(
-            data={
-                "status": "reached" if reason is None else "partial",
-                **({} if reason is None else {"reason": reason}),
-                "env_steps": steps,
-                "position_error_m": round(distance, 4),
-                "rotation_error_rad": round(angle, 3),
-            }
-        )
+        return self._run_move_to(xyz=xyz, orientation_rpy=orientation_rpy)
 
-    @tool
-    def set_gripper(
-        self, opening: Annotated[float, Field(ge=0.0, le=1.0)]
-    ) -> ToolResult:
+    def set_gripper(self, opening: float) -> ToolResult:
         """Drive the gripper to a normalized opening while holding the current pose."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         self._hold_opening = float(opening)
-        config = self._config
-        hold = self._measure_native()
-        previous, still, reason = hold.opening, 0, None
-        for steps in itertools.count():
-            current = self._measure_native()
-            error = opening - current.opening
-            still = (
-                still + 1
-                if abs(current.opening - previous) < config.settle_opening
-                else 0
-            )
-            previous = current.opening
-            settled = still >= config.settle_steps
-            within = abs(error) <= config.opening_tolerance
-            if within and settled:
-                break
-            if self.ended:
-                reason = self._ended_reason()
-            elif steps >= config.max_gripper_steps:
-                reason = "max_steps"
-            elif settled and error < 0:
-                reason = "blocked"
-            if reason is not None:
-                break
-            action, _, _ = self._pose_action(current, hold.xyz, hold.rotation)
-            self._step(action)
-        return ToolResult(
-            data={
-                "status": "reached" if reason is None else "partial",
-                **({} if reason is None else {"reason": reason}),
-                "env_steps": steps,
-                "opening_error": round(error, 3),
-                "opening": round(self._opening(), 3),
-            }
+        return self._run_set_gripper(
+            opening,
+            extra_result_fn=lambda: {"opening": round(self._opening(), 3)},
         )
 
     def _mobility_state(self):
@@ -373,13 +280,12 @@ class RoboCasaRLPrimitives(RecordedPerception):
             "env_steps": self.env_steps,
         }
 
-    @tool
     def move_base(
         self,
-        vx: Annotated[float, Field(ge=-0.35, le=0.35)] = 0,
-        vy: Annotated[float, Field(ge=-0.35, le=0.35)] = 0,
-        yaw_rate: Annotated[float, Field(ge=-0.5, le=0.5)] = 0,
-        duration_s: Annotated[float, Field(ge=0.1, le=2)] = 1,
+        vx: float = 0,
+        vy: float = 0,
+        yaw_rate: float = 0,
+        duration_s: float = 1,
     ) -> ToolResult:
         """Move the mobile base at bounded velocity in its current local frame, then stop."""
         physical = np.asarray([vx, vy, yaw_rate], dtype=float)
@@ -448,11 +354,10 @@ class RoboCasaRLPrimitives(RecordedPerception):
                 result.update(status="partial", reason="limited_motion")
         return ToolResult(data=result)
 
-    @tool
     def move_lift(
         self,
-        delta_m: Annotated[float, Field(ge=-0.25, le=0.25)],
-        duration_s: Annotated[float, Field(ge=0.1, le=5)] = 3,
+        delta_m: float,
+        duration_s: float = 3,
     ) -> ToolResult:
         """Raise or lower the arm's mounting support relative to its current measured height."""
         if (

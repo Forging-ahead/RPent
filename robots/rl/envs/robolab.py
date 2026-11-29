@@ -16,66 +16,27 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Any
 
 import numpy as np
-from pydantic import Field
 from scipy.spatial.transform import Rotation
 
-from robots.rl.geometry import Coordinates, grasp_axes, rpy_of, world_from_depth
+from robots.rl.envs.servo import (
+    CartesianServoMixin,
+    ControlConfig as _ControlConfig,
+    Measurement as _Measurement,
+    _clip_norm,
+)
+from robots.rl.geometry import Coordinates, grasp_axes, world_from_depth
 from robots.rl.perception import RecordedPerception
 from robots.robolab.access import CAMERAS
-from rpent.tools import ToolResult, tool
+from rpent.tools import ToolResult
 from rpent.tools.toolkit import ToolCancelled
 from rpent.utils.transforms import quaternion_wxyz, rotation_from_wxyz
 
-Vector3 = Annotated[list[float], Field(min_length=3, max_length=3)]
 
-
-@dataclass(frozen=True)
-class _ControlConfig:
-    position_step_m: float = 0.03
-    rotation_step_rad: float = 0.12
-    position_tolerance_m: float = 0.004
-    rotation_tolerance_rad: float = 0.02
-    settle_speed_m: float = 0.001
-    settle_speed_rad: float = 0.005
-    max_motion_steps: int = 300
-    stall_steps: int = 15
-    stall_progress_m: float = 0.002
-    stall_progress_rad: float = 0.01
-    opening_tolerance: float = 0.08
-    max_gripper_steps: int = 40
-    settle_steps: int = 3
-    settle_opening: float = 0.01
-    segment_min_score: float = 0.2
-
-
-@dataclass(frozen=True)
-class _Measurement:
-    xyz: np.ndarray
-    rotation: np.ndarray
-    opening: float
-
-    def state(self) -> dict[str, Any]:
-        return {
-            "pose": {
-                "xyz": [round(float(value), 4) for value in self.xyz],
-                "orientation_rpy": rpy_of(self.rotation),
-            },
-            "opening": round(self.opening, 3),
-        }
-
-
-def _clip_norm(vector: np.ndarray, limit: float) -> np.ndarray:
-    norm = float(np.linalg.norm(vector))
-    return vector if norm <= limit else vector * (limit / norm)
-
-
-class RoboLabRLPrimitives(RecordedPerception):
+class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
     """Servo the measured pad midpoint with the native DROID flange controller."""
 
     cameras = CAMERAS
@@ -198,14 +159,7 @@ class RoboLabRLPrimitives(RecordedPerception):
         return {**state, **self.terminal_flags(state)}
 
     def _fail(self, error: Exception, *, execution_uncertain: bool) -> None:
-        self.infrastructure_error = {
-            "stop_reason": "runtime_failure",
-            "error": f"{type(error).__name__}: {error}",
-            "execution_uncertain": execution_uncertain,
-        }
-        self._save_artifact(
-            "infrastructure_error.json", self.infrastructure_error, step=None
-        )
+        self._record_infrastructure_error(error, execution_uncertain=execution_uncertain)
 
     def _step(self, action: np.ndarray) -> None:
         self._check_cancelled()
@@ -225,10 +179,10 @@ class RoboLabRLPrimitives(RecordedPerception):
 
     def _pose_action(
         self, current: _Measurement, xyz: np.ndarray, rotation: np.ndarray
-    ) -> tuple[np.ndarray, float]:
+    ) -> tuple[np.ndarray, float, float]:
         offset = xyz - current.xyz
         rotvec = Rotation.from_matrix(rotation @ current.rotation.T).as_rotvec()
-        xyz = current.xyz + _clip_norm(offset, self._config.position_step_m)
+        target_xyz = current.xyz + _clip_norm(offset, self._config.position_step_m)
         axes = (
             Rotation.from_rotvec(
                 _clip_norm(rotvec, self._config.rotation_step_rad)
@@ -236,67 +190,27 @@ class RoboLabRLPrimitives(RecordedPerception):
             @ current.rotation
         )
         return (
-            np.r_[xyz, quaternion_wxyz(Rotation.from_matrix(axes))],
+            np.r_[target_xyz, quaternion_wxyz(Rotation.from_matrix(axes))],
+            float(np.linalg.norm(offset)),
             float(np.linalg.norm(rotvec)),
         )
 
     def _move_world_pose(self, target: np.ndarray, goal: np.ndarray) -> ToolResult:
         """Servo the pad midpoint by recomputing the flange target each step."""
-        config = self._config
-        errors: deque[tuple[float, float]] = deque(maxlen=config.stall_steps + 1)
-        reason = None
-        previous = self._measure_native()
-        for steps in range(config.max_motion_steps + 1):
-            current = self._measure_native()
-            site_target = self._site_target(target, goal, current)
-            action, angle = self._pose_action(current, site_target, goal)
-            distance = float(np.linalg.norm(target - self._tcp_world()))
-            errors.append((distance, angle))
-            settled = (
-                np.linalg.norm(current.xyz - previous.xyz) < config.settle_speed_m
-                and Rotation.from_matrix(
-                    current.rotation @ previous.rotation.T
-                ).magnitude()
-                < config.settle_speed_rad
-            )
-            previous = current
-            within = (
-                distance < config.position_tolerance_m
-                and angle < config.rotation_tolerance_rad
-            )
-            stalled = (
-                len(errors) > config.stall_steps
-                and errors[0][0] - distance < config.stall_progress_m
-                and errors[0][1] - angle < config.stall_progress_rad
-            )
-            if self.ended:
-                reason = self._ended_reason()
-            elif within and (settled or stalled or steps == config.max_motion_steps):
-                break
-            elif steps == config.max_motion_steps:
-                reason = "max_steps"
-            elif stalled:
-                reason = "stalled"
-            if reason is not None:
-                break
-            self._step(action)
-        return ToolResult(
-            data={
-                "status": "reached" if reason is None else "partial",
-                **({} if reason is None else {"reason": reason}),
-                "env_steps": steps,
-                "position_error_m": round(distance, 4),
-                "rotation_error_rad": round(angle, 3),
-            }
+        return self._run_world_pose_servo(
+            target,
+            goal,
+            check_ended_first=True,
+            tcp_world_fn=self._tcp_world,
+            site_target_fn=self._site_target,
         )
 
-    @tool
     def move_to(
         self,
-        xyz: Vector3 | None = None,
-        orientation_rpy: Vector3 | None = None,
+        xyz: list[float] | None = None,
+        orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
-        """Move the grasp TCP to absolute xyz in metres and fixed-axis XYZ RPY in radians. Omitted components keep their measured values. The previous gripper target stays active."""
+        """Move the grasp TCP to absolute xyz in metres and fixed-axis XYZ RPY in radians."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         if xyz is None and orientation_rpy is None:
@@ -317,9 +231,8 @@ class RoboLabRLPrimitives(RecordedPerception):
         )
         return self._move_world_pose(target, goal)
 
-    @tool
-    def set_gripper(self, opening: Annotated[float, Field(ge=0, le=1)]) -> ToolResult:
-        """Hold the TCP pose and drive the binary gripper. A blocked close reports partial and stops the batch. Use a fresh view and a short lift to verify the hold."""
+    def set_gripper(self, opening: float) -> ToolResult:
+        """Hold the TCP pose and drive the binary gripper."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         config = self._config
@@ -342,7 +255,7 @@ class RoboLabRLPrimitives(RecordedPerception):
                 reason = self._ended_reason()
                 break
             current = self._measure_native()
-            action, _ = self._pose_action(
+            action, _, _ = self._pose_action(
                 current,
                 self._site_target(target, start.rotation, current),
                 start.rotation,
@@ -386,11 +299,7 @@ class RoboLabRLPrimitives(RecordedPerception):
         )
 
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        if self.display_size is None or max(native_shape) <= self.display_size:
-            return native_shape
-        height, width = native_shape
-        scale = self.display_size / max(native_shape)
-        return max(1, round(height * scale)), max(1, round(width * scale))
+        return self._aspect_display_shape(native_shape)
 
     def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
         """Read a named RoboLab camera at the acknowledged native step."""

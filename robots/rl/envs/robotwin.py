@@ -262,18 +262,22 @@ class RoboTwinRLPrimitives(RecordedPerception):
         self._save_artifact("coordinates.json", self.frame.metadata(), None)
 
     def _call_calibration(self) -> dict[str, Any]:
-        if hasattr(self.env, "coordinate_calibration"):
-            return self.env.coordinate_calibration()
-        return self.env._client.call("env.coordinate_calibration")
+        return self.env.coordinate_calibration()
 
     def _call_measured_grippers(self) -> dict[str, dict[str, float]]:
-        if hasattr(self.env, "measured_grippers"):
-            return self.env.measured_grippers()
-        return self.env._client.call("env.measured_grippers")
+        return self.env.measured_grippers()
 
     def native_success(self) -> bool:
         self._success |= bool(self.env.last_info["episode_status"]["eval_success"])
         return self._success
+
+    def terminal_flags(self, state: dict[str, Any]) -> dict[str, bool]:
+        terminated = self.native_success()
+        truncated = (not terminated) and bool(
+            getattr(self.env, "truncated", False)
+            or state.get("truncated", self.env_steps >= self._max_episode_steps)
+        )
+        return {"terminated": terminated, "truncated": truncated}
 
     def jaw_mm(self) -> dict[str, float]:
         cached = getattr(self, "_last_jaw_mm", None)
@@ -377,11 +381,7 @@ class RoboTwinRLPrimitives(RecordedPerception):
 
     @staticmethod
     def _matrix(pose: Any) -> np.ndarray:
-        pose = np.asarray(pose, dtype=float)
-        result = np.eye(4)
-        result[:3, :3] = rotation_from_wxyz(pose[3:]).as_matrix()
-        result[:3, 3] = pose[:3]
-        return result
+        return geometry.pose_matrix(pose)
 
     def _execute_arm_path(
         self, arm: Literal["left", "right"], position: np.ndarray, velocity: np.ndarray
@@ -470,22 +470,13 @@ class RoboTwinRLPrimitives(RecordedPerception):
             result.data["reason"] = "not_at_target"
         return result
 
-    @tool
     def move_to(
         self,
         arm: Literal["left", "right"],
-        xyz: Annotated[list[float], Field(min_length=3, max_length=3)] | None = None,
-        orientation_rpy: Annotated[list[float], Field(min_length=3, max_length=3)]
-        | None = None,
+        xyz: list[float] | None = None,
+        orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
-        """Move an anatomical arm's native grasp TCP to an absolute general-frame target.
-
-        Positions use metres. orientation_rpy uses radians with Rz(yaw)Ry(pitch)Rx(roll).
-        Supply xyz, orientation_rpy, or both. Omitted parts hold their measured values.
-        The other arm and both grippers keep their previous targets.
-        Read the returned measured pose and reached/partial
-        status to determine what actually happened.
-        """
+        """Move an anatomical arm's native grasp TCP to an absolute general-frame target."""
         if xyz is None and orientation_rpy is None:
             return ToolResult(data={"error": "Supply xyz, orientation_rpy, or both"})
         native = self.env.last_info["robot_state"]
@@ -494,18 +485,12 @@ class RoboTwinRLPrimitives(RecordedPerception):
         )
         return self._move_arm(arm, self._matrix(target))
 
-    @tool
     def set_gripper(
         self,
         arm: Literal["left", "right"],
-        opening: Annotated[float, Field(ge=0, le=1)],
+        opening: float,
     ) -> ToolResult:
-        """Set one normalized gripper opening while holding both arm poses. 0 closes, 1 opens; an opening target or jaw contact is not proof that an object is held.
-
-        Args:
-            arm: Anatomical left or right arm.
-            opening: Normalized opening, from 0 closed to 1 open.
-        """
+        """Set one normalized gripper opening while holding both arm poses."""
         remaining = self._max_episode_steps - self.env_steps
         if self.ended or remaining <= 0:
             return ToolResult(data={"error": "episode_ended"})

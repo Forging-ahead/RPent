@@ -8,20 +8,24 @@
 RLinf AgentLoop / Standalone Rollout
    │  HTTP (binary octet-stream /sessions/open & /execute, JSON /close & /pool/*)
    ▼
-robots/rl/server.py  (FastAPI + SimPoolManager / SimPoolRouter over Unix-socket warm workers)
+robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
+   ├── robots/rl/protocol/       (shared zero-heavy-dep wire, validation, conversation, SimPoolClient)
+   ├── robots/rl/pool/           (NVML VRAM admission, warm UDS workers, SimPoolManager, SimPoolRouter, FastAPI app)
+   ├── robots/rl/sft/            (EndpointPool, schedule/atomic save, rollout, CleanChain SFT export, Qwen3.5 verify)
    ├── robots/rl/toolkit.py      (RLToolkit, ordered action-batch execution, observe=, jaw_mm)
    ├── robots/rl/perception.py   (RecordedPerception, SAM3 segmentation, RGB-D back-projection)
    ├── robots/rl/envs/
+   │     ├── registry.py         (single source of truth EnvSpec + WorkerBackend for all 7 sims)
+   │     ├── servo.py            (shared CartesianServoMixin, ControlConfig, Measurement)
    │     ├── libero.py           (LocalLiberoEnv + LiberoRLPrimitives)
    │     ├── robotwin.py         (LocalRoboTwinEnv + RoboTwinRLPrimitives)
    │     ├── metaworld.py        (LocalMetaWorldEnv + MetaWorldRLPrimitives)
-   │     ├── maniskill.py        (LocalManiSkillEnv, ManiSkillRLPrimitives)
+   │     ├── maniskill.py        (LocalManiSkillEnv + ManiSkillRLPrimitives)
    │     ├── robocasa.py         (RoboCasaRLPrimitives)
    │     ├── robodojo.py         (RoboDojoRLPrimitives)
    │     └── robolab.py          (RoboLabRLPrimitives)
-   ├── robots/rl/conversation.py (EpisodeConversation, validation retries, base/dynamic compaction)
    ├── robots/rl/geometry.py     (camera projection, back-projection, PNG encode/overlay)
-   ├── robots/rl/units.py        (centimetre/metre translation, per-env default resolutions)
+   ├── robots/rl/units.py        (centimetre/metre translation, publish_tool_schema)
    └── robots/rl/prompts/        (shared & per-simulator prompt templates)
 ```
 
@@ -210,11 +214,21 @@ For topologies that aggregate simulator pools across multiple hosts or collocate
 | **Proxy interception on internal VPC / loopback HTTP** | Container `HTTP_PROXY` variables hijacked internal simulator pool traffic. | Set `trust_env=False` in `SimPoolRouter` / clients and explicitly clear `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + set `NO_PROXY` in `serve.py` YAML. |
 | **Intermittent 0-byte reads on shared BeeGFS/NFS under high concurrency** | Concurrent opens of MuJoCo meshes and Python packages across dozens of workers trigger distributed-FS short-reads. | Stage `envs/`, `assets/`, and repos into node-local RAM tmpfs (`/dev/shm/rpent_ppo`, symlinked at `/tmp/rpent_ppo`) when running on affected shared filesystems. |
 
+### 3. Fast Batched Cold-Start, `/dev/shm` Staging & 3-Layer OOM Fault Tolerance
+
+- **Stage simulator runtimes onto node-local `/dev/shm` tmpfs on every Env host (both H100 and A100)**: Use `python tools/rl/stage_shm.py --stage-root /dev/shm/rpent_ppo ...` to copy `RPent`, `RLinf`, simulator venvs, `.python`, `sam3.pt`, and simulator assets onto RAM tmpfs (automatically rewriting `pyvenv.cfg`, shebangs, and `.pth` entries) so worker spawns, Python imports, and asset loads never stall on shared BeeGFS/NFS metadata contention.
+- **Fast batched spawn + full open concurrency**: Default `max_concurrent_spawns: 16` across all simulator hosts so warm worker pools start quickly without CPU/IO storms, and **never** throttle `/sessions/open` with `RPENT_MAX_CONCURRENT_OPENS`.
+- **3-layer OOM & crash resilience** (`robots/rl/pool/` + `tools/rl/serve.py` + RLinf `agent_loop.py`):
+  1. **Layer 1 (`SimPoolManager` single-host pre-open estimation + post-OOM self-healing)**: Reads per-GPU free VRAM via lightweight cached `ctypes` NVML (`nvidia-smi` fallback, zero CUDA context in manager), selects the idle worker on the GPU with highest effective free VRAM (`actual_free - in_flight_open_reservation`), reconciles in-flight open reservations FIFO against actual NVML free-VRAM drops (preventing double-counting during concurrent opens, with object-identity reservations), pauses new opens briefly when all GPUs are below `--min-free-vram-gb` (defaults: `5.0` GiB RoboTwin, `2.0` GiB LIBERO/ManiSkill, `6.0` GiB RoboLab/RoboDojo; `--open-est-vram-gb`: `2.0` / `0.8` / `3.0` GiB; `--open-vram-wait-timeout-s`: `15s`), and on CUDA/Vulkan OOM or worker crash immediately kills/respawns the worker and retries on another GPU with exponential backoff before returning HTTP `503`. Mid-execute OOM/crashes also immediately recycle the worker and return HTTP `503`.
+  2. **Layer 2 (`SimPoolRouter` cross-host failover)**: On retryable backend open errors (`502`/`503`/`504`, OOM `500`, or transport drops), releases the reservation, puts the failing backend in brief cooldown (`--failover-cooldown-s`, default `10s`), and automatically fails over to another healthy backend host.
+  3. **Layer 3 (RLinf `RPentAgentLoopWorker` client backoff + `GroupDiscarded` isolation)**: Retries infrastructure errors with exponential backoff (`max_infra_retries: 3`, `infra_retry_backoff_s: 5.0`); if retries are still exhausted in async mode, `RPentEpisodeError` (subclass of `GroupDiscarded`) cleanly cancels and discards only that single group (bounded by `rollout_buffer.max_dropped_groups_per_step`) instead of terminating distributed training.
+
 ## Unit Tests
 
 ```bash
 pytest tests/unit_tests/robots/rl/test_rl_core.py \
        tests/unit_tests/robots/rl/test_sim_pool_multinode.py \
        tests/unit_tests/robots/rl/test_metaworld_episode.py \
+       tests/unit_tests/robots/rl/test_maniskill_episode.py \
        tests/unit_tests/robots/robolab/ -v
 ```

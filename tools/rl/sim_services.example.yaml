@@ -61,7 +61,7 @@ simulators:
   #   gpus: [4, 5, 6, 7]
   #   workers: 4
   #   assets_path: /path/to/assets/robodojo
-  #   max_concurrent_spawns: 2
+  #   max_concurrent_spawns: 16
   #   max_episodes_per_worker: 30
   #   sleepable: false
   #   env:
@@ -75,6 +75,7 @@ simulators:
   #   port: 28567
   #   gpus: [4, 5, 6, 7]
   #   workers: 8
+  #   max_concurrent_spawns: 16
   #   env:
   #     MS_ASSET_DIR: /path/to/assets/maniskill
 
@@ -83,7 +84,7 @@ simulators:
   #   port: 28564
   #   gpus: [7]
   #   workers: 1
-  #   max_concurrent_spawns: 1
+  #   max_concurrent_spawns: 16
   #   max_episodes_per_worker: 30
   #   sleepable: false
   #   env:

@@ -106,14 +106,7 @@ class RoboDojoRLPrimitives(RecordedPerception):
         except ToolCancelled:
             raise
         except Exception as error:
-            self.infrastructure_error = {
-                "stop_reason": "runtime_failure",
-                "error": f"{type(error).__name__}: {error}",
-                "execution_uncertain": True,
-            }
-            self._save_artifact(
-                "infrastructure_error.json", self.infrastructure_error, None
-            )
+            self._record_infrastructure_error(error, execution_uncertain=True)
             raise
 
     def native_success(self) -> bool:
@@ -200,12 +193,11 @@ class RoboDojoRLPrimitives(RecordedPerception):
             },
         )
 
-    @tool
     def move_to(
         self,
         arm: Literal["left", "right"],
-        xyz: Vector3 | None = None,
-        orientation_rpy: Vector3 | None = None,
+        xyz: list[float] | None = None,
+        orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
         """Move one grasp TCP to absolute xyz in metres and fixed-axis XYZ RPY in radians."""
         if xyz is None and orientation_rpy is None:
@@ -256,11 +248,10 @@ class RoboDojoRLPrimitives(RecordedPerception):
         )
         return result
 
-    @tool
     def set_gripper(
         self,
         arm: Literal["left", "right"],
-        opening: Annotated[float, Field(ge=0, le=1)],
+        opening: float,
     ) -> ToolResult:
         """Set the selected gripper opening, 0 closed to 1 open, retaining both arm targets."""
         result = self._native_call(self.native.set_gripper, arm=arm, val=opening)

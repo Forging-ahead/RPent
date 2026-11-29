@@ -16,15 +16,19 @@
 
 from __future__ import annotations
 
-import itertools
-from dataclasses import dataclass
 from typing import Annotated, Any
 
 import numpy as np
 from pydantic import Field
 from scipy.spatial.transform import Rotation
 
-from robots.rl import geometry
+from robots.rl.envs.servo import (
+    CartesianServoMixin,
+    ControlConfig,
+    Measurement,
+    _clip_norm,
+    _stalled,
+)
 from robots.rl.geometry import (
     Coordinates,
     grasp_axes,
@@ -180,59 +184,7 @@ class UnsupportedRobotPolicy(ValueError):
     """The registered robot lacks a public RPent action for this embodiment."""
 
 
-@dataclass(frozen=True)
-class ControlConfig:
-    """Backend servo limits; planners never set these."""
-
-    position_step_m: float = 0.03
-    rotation_step_rad: float = 0.12
-    position_tolerance_m: float = 0.004
-    rotation_tolerance_rad: float = 0.02
-    settle_speed_m: float = 0.001
-    settle_speed_rad: float = 0.005
-    max_motion_steps: int = 300
-    stall_steps: int = 15
-    stall_progress_m: float = 0.002
-    stall_progress_rad: float = 0.01
-    opening_tolerance: float = 0.08
-    max_gripper_steps: int = 40
-    settle_steps: int = 3
-    settle_opening: float = 0.01
-
-
-@dataclass(frozen=True)
-class Measurement:
-    """Measured end-effector pose and normalized gripper opening."""
-
-    xyz: np.ndarray
-    rotation: np.ndarray
-    opening: float | None
-
-    def state(self) -> dict[str, Any]:
-        state = {
-            "pose": {
-                "xyz": [round(float(value), 4) for value in self.xyz],
-                "orientation_rpy": geometry.rpy_of(self.rotation),
-            },
-        }
-        if self.opening is not None:
-            state["opening"] = round(self.opening, 3)
-        return state
-
-
-def _clip_norm(vector: np.ndarray, limit: float) -> np.ndarray:
-    norm = float(np.linalg.norm(vector))
-    return vector if norm <= limit else vector * (limit / norm)
-
-
-def _stalled(errors: list[tuple[float, float]], config: ControlConfig) -> bool:
-    if len(errors) <= config.stall_steps:
-        return False
-    (old_d, old_a), (d, a) = errors[-1 - config.stall_steps], errors[-1]
-    return old_d - d < config.stall_progress_m and old_a - a < config.stall_progress_rad
-
-
-class ManiSkillArm:
+class ManiSkillArm(CartesianServoMixin):
     def __init__(self, episode, agent):
         self.episode = episode
         self.agent = agent
@@ -512,119 +464,23 @@ class ManiSkillArm:
         self.last = action
         self.episode.step_controllers()
 
-    def measure(self) -> Measurement:
-        native = self._measure_native()
-        return Measurement(
-            self.coordinates.points(native.xyz),
-            self.coordinates.orientation(native.rotation @ self.tool_rotation),
-            native.opening,
-        )
-
     def move_to(
         self,
         xyz: list[float] | None = None,
         orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
         """Servo the native TCP, keeping omitted components at their measured values."""
-        if self.ended:
-            return ToolResult(data={"error": "episode_ended"})
-        if xyz is None and orientation_rpy is None:
-            return ToolResult(data={"error": "Supply xyz, orientation_rpy, or both."})
-        start = self.measure()
-        target = self.coordinates.world_position(
-            start.xyz if xyz is None else np.asarray(xyz, dtype=np.float64)
-        )
-        goal = (
-            self.coordinates.world_orientation(start.rotation)
-            if orientation_rpy is None
-            else self.coordinates.world_orientation(
-                Rotation.from_euler("xyz", orientation_rpy).as_matrix()
-            )
-        ) @ self.tool_rotation.T
-        config = self._config
-        errors: list[tuple[float, float]] = []
-        reason = None
-        previous = self._measure_native()
-        for steps in itertools.count():
-            current = self._measure_native()
-            action, distance, angle = self._pose_action(current, target, goal)
-            errors.append((distance, angle))
-            settled = (
-                np.linalg.norm(current.xyz - previous.xyz) < config.settle_speed_m
-                and Rotation.from_matrix(
-                    current.rotation @ previous.rotation.T
-                ).magnitude()
-                < config.settle_speed_rad
-            )
-            previous = current
-            within = (
-                distance < config.position_tolerance_m
-                and angle < config.rotation_tolerance_rad
-            )
-            stalled = _stalled(errors, config)
-            if within and (settled or stalled or steps >= config.max_motion_steps):
-                break
-            if self.ended:
-                reason = self._ended_reason()
-            elif steps >= config.max_motion_steps:
-                reason = "max_steps"
-            elif stalled:
-                reason = "stalled"
-            if reason is not None:
-                break
-            self._step(action)
-        return ToolResult(
-            data={
-                "status": "reached" if reason is None else "partial",
-                **({} if reason is None else {"reason": reason}),
-                "env_steps": steps,
-                "position_error_m": round(distance, 4),
-                "rotation_error_rad": round(angle, 3),
-            }
-        )
+        return self._run_move_to(xyz=xyz, orientation_rpy=orientation_rpy)
 
     def set_gripper(self, opening: float) -> ToolResult:
         """Change the jaw opening while holding the measured TCP pose."""
         if not self.has_gripper:
             raise UnsupportedRobotPolicy(f"{self.agent.uid} has no gripper")
-        if self.ended:
-            return ToolResult(data={"error": "episode_ended"})
-        config = self._config
-        hold = self._measure_native()
-        hold_xyz = hold.xyz.copy()
-        previous, still, reason = hold.opening, 0, None
-        for steps in itertools.count():
-            current = self._measure_native()
-            error = opening - current.opening
-            still = (
-                still + 1
-                if abs(current.opening - previous) < config.settle_opening
-                else 0
-            )
-            previous = current.opening
-            settled = still >= config.settle_steps
-            within = abs(error) <= config.opening_tolerance
-            if within and settled:
-                break
-            if self.ended:
-                reason = self._ended_reason()
-            elif steps >= config.max_gripper_steps:
-                reason = "max_steps"
-            elif settled and error < 0:
-                reason = "blocked"
-            if reason is not None:
-                break
-            action, _, _ = self._pose_action(current, hold_xyz, hold.rotation)
-            self._command_gripper(action, opening)
-            self._step(action)
-        return ToolResult(
-            data={
-                "status": "reached" if reason is None else "partial",
-                **({} if reason is None else {"reason": reason}),
-                "env_steps": steps,
-                "opening_error": round(error, 3),
-            }
-        )
+
+        def _apply(action: np.ndarray, target_opening: float, _error: float, _within: bool) -> None:
+            self._command_gripper(action, target_opening)
+
+        return self._run_set_gripper(opening, apply_gripper=_apply)
 
 
 class ManiSkillRLPrimitives(RecordedPerception):
@@ -633,11 +489,7 @@ class ManiSkillRLPrimitives(RecordedPerception):
     defer_unrecorded_capture = True
 
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
-        if self.display_size is None or max(native_shape) <= self.display_size:
-            return native_shape
-        height, width = native_shape
-        scale = self.display_size / max(native_shape)
-        return max(1, round(height * scale)), max(1, round(width * scale))
+        return self._aspect_display_shape(native_shape)
 
     @staticmethod
     def tool_profile(toolkit, perception):
