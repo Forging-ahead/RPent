@@ -39,7 +39,7 @@ from robots.rl.units import CAMERAS
 from rpent.tools import ToolResult, tool
 
 TASK_DESCRIPTIONS = json.loads(
-    Path(__file__).with_name("maniskill_tasks.json").read_text()
+    (Path(__file__).parents[1] / "maniskill_tasks.json").read_text(encoding="utf-8")
 )["tasks"]
 
 

@@ -128,7 +128,7 @@ python -m robots.rl.server serve --env maniskill --workers 1 --gpus 0 \
   --port 28567 --sam3-endpoint http://127.0.0.1:28510
 ```
 
-The 25 supported RGB-D tasks are listed in [the task catalog](envs/maniskill_tasks.json).
+The 25 supported RGB-D tasks are listed in [the task catalog](maniskill_tasks.json).
 
 #### RoboLab DROID
 
