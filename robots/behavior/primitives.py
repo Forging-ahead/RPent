@@ -14,11 +14,60 @@
 
 """Action primitives for BEHAVIOR."""
 
+import os
 from collections.abc import Callable
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Annotated, Literal
 
-from robots.behavior.env_client import BehaviorEnvClient
+import numpy as np
+from pydantic import Field, FiniteFloat
+from scipy.spatial.transform import Rotation
+
+from robots.behavior.env_client import EEF_XYZ, BehaviorEnvClient
 from rpent.robots.components.pi05_vla_client import Pi05VLAClient
 from rpent.tools import ToolResult, tool, tool_error
+
+
+def _solve_arm_ik(
+    arm: str, qpos: np.ndarray, trunk: np.ndarray, delta: np.ndarray
+) -> np.ndarray | None:
+    """Solve the selected R1Pro chain at the measured trunk configuration."""
+    from curobo.types.math import Pose
+    from curobo.wrap.reacher.ik_solver import IKSolver, IKSolverConfig
+
+    data_path = Path(os.getenv("OMNIGIBSON_DATA_PATH", "../../datasets")).expanduser()
+    if not data_path.is_absolute():
+        sdk = find_spec("omnigibson")
+        if sdk is None or sdk.origin is None:
+            raise ValueError("Set OMNIGIBSON_DATA_PATH to an absolute dataset path.")
+        data_path = Path(sdk.origin).resolve().parent / data_path
+    kinematics = {
+        "urdf_path": str(
+            data_path / "omnigibson-robot-assets/models/r1pro/urdf/r1pro.urdf"
+        ),
+        "base_link": "base_link",
+        "ee_link": f"{arm}_gripper_link",
+        "lock_joints": {f"torso_joint{i}": float(q) for i, q in enumerate(trunk, 1)},
+    }
+    config = IKSolverConfig.load_from_robot_config(
+        {"kinematics": kinematics},
+        num_seeds=8,
+        self_collision_check=False,
+        use_cuda_graph=False,
+    )
+    solver = IKSolver(config)
+    q = solver.tensor_args.to_device(qpos).reshape(1, 7)
+    grip = solver.fk(q)
+    # With fixed orientation, gripper link and measured EEF translate by the same vector.
+    goal = Pose(
+        position=grip.ee_position + solver.tensor_args.to_device(delta),
+        quaternion=grip.ee_quaternion,
+    )
+    result = solver.solve_single(goal, retract_config=q, seed_config=q.unsqueeze(0))
+    if result.success.item():
+        return result.solution[0, 0].detach().cpu().numpy()
+    return None
 
 
 class BehaviorPrimitives:
@@ -36,7 +85,7 @@ class BehaviorPrimitives:
 
     @tool
     def vla_act(self) -> ToolResult:
-        """Use the current task and camera observations to execute one VLA action block."""
+        """Execute one visual policy block. Use it for contact after a reached waypoint or to reposition after IK failure."""
         if self.env.execution_unknown:
             return tool_error(
                 "execution_unknown", "The last execution could not be confirmed."
@@ -48,3 +97,75 @@ class BehaviorPrimitives:
         self._check_cancelled()
         _, reward, _, _, _ = self.env.chunk_step(actions)
         return ToolResult(data={"requested_actions": len(actions), "reward": reward})
+
+    @tool
+    def move_to(
+        self,
+        *,
+        arm: Literal["left", "right"],
+        xyz: Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)],
+    ) -> ToolResult:
+        """Make one short free-space correction with the current wrist orientation and fixed torso.
+
+        The gripper keeps its current command. A reached waypoint confirms wrist alignment.
+        Use vla_act() next in an active episode and observe the object to verify grasp or release.
+
+        Args:
+            arm: Free hand with a clear approach. Keep a supporting hand still.
+            xyz: Absolute [x, y, z] in robot-base metres from the latest observation.
+                Choose a nearby waypoint that reduces the 3D gap to the part and leaves clearance for contact.
+        """
+        if self.env.execution_unknown:
+            return tool_error(
+                "execution_unknown", "The last execution could not be confirmed."
+            )
+        if self.env.terminated or self.env.truncated:
+            return tool_error("episode_ended", "The environment episode has ended.")
+        state = self.env.last_obs["states"][0]
+        if state.shape != (61,):
+            return tool_error(
+                "unsupported_state",
+                "move_to requires the 61-value R1Pro evaluation state.",
+            )
+        target = np.asarray(xyz)
+        hand = EEF_XYZ[arm]
+        left, right, trunk = state[3:10], state[28:35], state[53:57]
+        start = left if arm == "left" else right
+        joints = _solve_arm_ik(arm, start, trunk, target - state[hand])
+        if joints is None:
+            return tool_error(
+                "ik_failed",
+                "No joint solution for the requested hand position and orientation.",
+            )
+
+        grips = self.env.gripper_commands
+        if grips is None:
+            # Smooth grippers map a symmetric opening of 0..0.05 m per finger to -1..1.
+            grips = np.clip(
+                40 * np.array([state[24:26].mean(), state[49:51].mean()]) - 1, -1, 1
+            )
+        hold = np.r_[np.zeros(3), trunk, left, grips[0], right, grips[1]]
+        ramp = max(1, int(np.ceil(np.max(np.abs(joints - start)) / 0.02)))
+        # Interpolate absolute joint targets, then allow the position controller to settle.
+        actions = np.tile(hold, (ramp + 20, 1)).astype(np.float32)
+        moving = slice(7, 14) if arm == "left" else slice(15, 22)
+        actions[:ramp, moving] = np.linspace(start, joints, ramp + 1)[1:]
+        actions[ramp:, moving] = joints
+        self._check_cancelled()
+        obs, reward, _, _, _ = self.env.chunk_step(actions)
+        final_state = obs["states"][0]
+        final = final_state[hand]
+        distance = float(np.linalg.norm(final - target))
+        quat = slice(hand.stop, hand.stop + 4)
+        before, after = Rotation.from_quat([state[quat], final_state[quat]])
+        angle_deg = float(np.degrees((after * before.inv()).magnitude()))
+        return ToolResult(
+            data={
+                "reached": distance <= 0.01 and angle_deg <= 5.0,
+                "final_eef_xyz": final.tolist(),
+                "final_dist_m": distance,
+                "orientation_error_deg": angle_deg,
+                "requested_actions": len(actions),
+                "reward": reward,
+            }
+        )

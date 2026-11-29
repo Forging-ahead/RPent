@@ -14,12 +14,13 @@
 
 """Planner tools and observation capture for BEHAVIOR."""
 
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from robots.behavior.env_client import BehaviorEnvClient
 from robots.behavior.primitives import BehaviorPrimitives
-from robots.behavior.tools import dump_state
+from robots.behavior.tools import dump_state, view_env_state
 from rpent.dashboard.events import DashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.robots.components.pi05_vla_client import Pi05VLAClient
@@ -38,14 +39,21 @@ class BehaviorToolkit(Toolkit):
         output_dir: Path,
         dashboard_events: DashboardEventSink,
         memory: MemoryManager,
+        enable_move_to: bool = True,
     ) -> None:
         super().__init__(
             state=EnvState(output_dir), dashboard_events=dashboard_events, memory=memory
         )
         self._env = env
         self._primitives = BehaviorPrimitives(env, model, self.raise_if_cancelled)
-        dump_state(env, self.state)
+        initial = dump_state(env, self.state, command={"action": "reset"}, elapsed_s=0.0)
+        self._publish_step(initial)
         self.add_tool(self._primitives.vla_act)
+        if enable_move_to:
+            self.add_tool(self._primitives.move_to)
+        self.add_tool(
+            view_env_state.with_handler(partial(view_env_state, state=self.state, env=env))
+        )
 
     def _register_common_tools(self) -> None:
         # This integration exposes tools explicitly.
@@ -59,9 +67,10 @@ class BehaviorToolkit(Toolkit):
             return ToolResult(
                 data={**result, "execution_unknown": self._env.execution_unknown}
             )
-        return dump_state(
+        record = dump_state(
             self._env, self.state, command=command, result=result, elapsed_s=elapsed_s
         )
+        return view_env_state(step=record.step_idx, state=self.state)
 
     def solved(self) -> bool:
         """Use the latest confirmed native environment success flag."""

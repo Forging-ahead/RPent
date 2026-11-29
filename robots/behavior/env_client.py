@@ -20,6 +20,9 @@ import numpy as np
 
 from rpent.robots.components.env_client_base import BaseEnvClient
 
+# R1Pro's 61-value evaluation observation expresses both hands in the base frame.
+EEF_XYZ = {"left": slice(17, 20), "right": slice(42, 45)}
+
 
 class BehaviorEnvClient(BaseEnvClient):
     """Keep the latest confirmed observation and episode status."""
@@ -38,6 +41,8 @@ class BehaviorEnvClient(BaseEnvClient):
     ) -> None:
         self._slot = slot
         self._instance_id = instance_id
+        self.scene_views: dict[int, dict] = {}
+        self.gripper_commands: np.ndarray | None = None
         super().__init__(
             client, expected_meta=expected_meta, reset_on_connect=reset_on_connect
         )
@@ -50,8 +55,18 @@ class BehaviorEnvClient(BaseEnvClient):
             kwargs={"slot": self._slot, "instance_id": self._instance_id},
             timeout_s=self._TIMEOUT_S["env.reset"],
         )
+        self.gripper_commands = None
+        self.scene_views.clear()
         self.terminated = self.truncated = self.execution_unknown = False
         return self.last_obs, self.last_info
+
+    def get_scene_state(self):
+        """Observe this client's slot without changing its action receipt."""
+        if self.execution_unknown:
+            raise RuntimeError("Reset before querying an unconfirmed episode.")
+        return self._client.call(
+            "env.get_scene_state", kwargs={"slot": self._slot}, timeout_s=120
+        )
 
     def chunk_step(
         self, flat_actions: np.ndarray, *, return_all_frames: bool = False
@@ -72,5 +87,6 @@ class BehaviorEnvClient(BaseEnvClient):
             timeout_s=self._TIMEOUT_S["env.chunk_step"],
         )
         self.last_obs, _, self.terminated, self.truncated, self.last_info = result
+        self.gripper_commands = np.asarray(flat_actions)[-1, [14, 22]].copy()
         self.execution_unknown = False
         return tuple(result)

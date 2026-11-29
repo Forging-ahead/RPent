@@ -64,6 +64,11 @@ Documentation = "https://rpent.readthedocs.io/en/latest/"
 "Bug Report" = "https://github.com/RLinf/RPent/issues"
 
 [project.optional-dependencies]
+behavior = [
+    # Agent-side motion planning. The simulator runs in RLinf's BEHAVIOR environment.
+    "omegaconf>=2.3,<3",
+    "nvidia-curobo @ git+https://github.com/NVlabs/curobo.git@v0.7.8",
+]
 test = [
     "coverage",
     "pytest",

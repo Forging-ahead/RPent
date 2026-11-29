@@ -19,8 +19,10 @@ import pytest
 
 from robots.behavior.env_client import BehaviorEnvClient
 from robots.behavior.env_server import BehaviorEnvFacade
+from robots.behavior.primitives import BehaviorPrimitives
 from robots.behavior.toolkit import BehaviorToolkit
-from rpent.dashboard.events import NullDashboardEventSink
+from robots.behavior.tools import _object_progress, view_env_state
+from rpent.dashboard.events import DashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.robots.components.pi05_vla_client import Pi05VLAClient
 
@@ -46,7 +48,7 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     native = Mock()
     native.reset.return_value = {**obs, "main_depths": np.zeros((1, 2, 2))}, initial
     native.chunk_step.return_value = (
-        [None, obs],
+        [None, {**obs, "main_images": image + 1}],
         np.array([[0, 1]]),
         np.array([[False, False]]),
         np.array([[False, True]]),
@@ -61,15 +63,32 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     model_rpc = Mock()
     model_rpc.call.return_value = np.arange(46, dtype=np.float32).reshape(1, 2, 23)
     model = Pi05VLAClient(model_rpc, embodiment="behavior")
+    dashboard = Mock(spec=DashboardEventSink)
     toolkit = BehaviorToolkit(
         env=env,
         model=model,
         output_dir=tmp_path / "run",
-        dashboard_events=NullDashboardEventSink(),
+        dashboard_events=dashboard,
         memory=MemoryManager(tmp_path / "memory"),
     )
 
-    assert [declaration.name for declaration in toolkit.list_tools()] == ["vla_act"]
+    assert [declaration.name for declaration in toolkit.list_tools()] == [
+        "vla_act",
+        "move_to",
+        "view_env_state",
+    ]
+    assert dashboard.emit.call_args.args[0].record.step_idx == 0
+    objects = {"radio_0": {"category": "radio", "pose": [0, 0, 0, 0, 0, 0, 1]}}
+    native.get_scene_state.return_value = obs, {"objects": objects, "scene_step": 0}
+    previous = toolkit.state.latest_record()
+    view = toolkit.execute_tool("view_env_state", {})
+    assert not view.is_error and view.data["scene_step"] == 0 and len(view.images) == 3
+    assert "\n" not in view.to_text()
+    assert toolkit.state.latest_record() == previous
+    filtered = toolkit.execute_tool("view_env_state", {"category": "radio"})
+    assert filtered.data["objects"] == objects
+    assert list(env.scene_views) == [0]
+    native.chunk_step.assert_not_called()
     result = toolkit.execute_tool("vla_act", {})
     assert not result.is_error and result.data["episode_length"] == 1
     assert result.data["truncated"] and not result.data["terminated"]
@@ -81,9 +100,92 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     np.testing.assert_array_equal(
         native.chunk_step.call_args.args[0], model_rpc.call.return_value
     )
-    assert toolkit.state.get(-1).command == {"action": "vla_act"}
+    record = toolkit.state.get(1)
+    assert record.command == {"action": "vla_act"}
+    assert result.data["log"] == {
+        "command": record.command, "result": record.result, "elapsed_s": record.elapsed_s
+    }
+    for index in (0, 1, -1):
+        saved = toolkit.execute_tool("view_env_state", {"step": index})
+        expected = toolkit.state.get(index)
+        assert saved.data["step"] == expected.step_idx
+        assert saved.data["state"] == expected.state
+        assert saved.data["log"]["result"] == expected.result
+        assert saved.data["artifacts"] == sorted(expected.artifacts)
+        assert saved.images == (view.images if index == 0 else result.images)
+    assert view.images[0] != result.images[0]
+    archived = view_env_state(step=0, state=tmp_path / "run")
+    assert archived.images == view.images and archived.data["step"] == 0
+    historical = toolkit.execute_tool("view_env_state", {"step": 0, "category": "radio"})
+    assert historical.is_error
+    assert native.get_scene_state.call_count == 2
+    assert toolkit.state.latest_record() == record
     assert toolkit.execute_tool("vla_act", {}).is_error
     native.chunk_step.assert_called_once()
+    np.testing.assert_equal(env.gripper_commands, model_rpc.call.return_value[0, -1, [14, 22]])
+    env.reset()
+    assert env.gripper_commands is None and not env.scene_views
+
+
+@pytest.mark.parametrize(
+    ("arm", "moving", "still"),
+    [("left", slice(7, 14), slice(15, 22)), ("right", slice(15, 22), slice(7, 14))],
+)
+def test_move_to_submits_only_selected_arm_and_reads_actual_pose(
+    monkeypatch, arm, moving, still
+):
+    state = np.zeros((1, 61), np.float32)
+    state[0, [23, 48]] = 1  # xyzw wrist orientations
+    env = Mock(
+        last_obs={"states": state},
+        gripper_commands=[-0.75, 0.5],
+        execution_unknown=False,
+        terminated=False,
+        truncated=False,
+    )
+    env.chunk_step.return_value = (env.last_obs, 0.0, False, False, {})
+    solve = Mock(side_effect=[None, np.full(7, 0.1)])
+    monkeypatch.setattr("robots.behavior.primitives._solve_arm_ik", solve)
+    motion = BehaviorPrimitives(env, Mock(), Mock())
+    target = [0.03, 0, 0]
+    assert motion.move_to(arm=arm, xyz=target).is_error
+    env.chunk_step.assert_not_called()
+    result = motion.move_to(arm=arm, xyz=target)
+    assert not result.data["reached"] and result.data["final_dist_m"] == pytest.approx(
+        0.03
+    )
+    (actions,) = env.chunk_step.call_args.args
+    assert np.allclose(actions[-1, moving], 0.1) and np.all(actions[:, still] == 0)
+    assert np.all(actions[:, [14, 22]] == env.gripper_commands)
+
+
+@pytest.mark.parametrize("moves_in_room", [False, True])
+def test_progress_distinguishes_object_motion_from_base_motion(moves_in_room):
+    views = []
+    for step in range(3):
+        pose = [step * 0.1, 0, 0, 0, 0, 0, 1]
+        floor = {
+            "category": "floors",
+            "pose": [0, *pose[1:]] if moves_in_room else pose,
+        }
+        obj = {
+            "category": "box",
+            "pose": pose,
+            "parts": {"lid": {"pose": pose}},
+            "open": step == 2,
+        }
+        hands = {"left": {"pose": pose}, "right": {"pose": [0.5, *pose[1:]]}}
+        views.append(
+            {
+                "scene_step": step,
+                "objects": {"floor": floor, "box": obj},
+                "hands": hands,
+            }
+        )
+    progress = _object_progress(views, "box")
+    assert progress["moving_with_hand"] == ("left" if moves_in_room else "unknown")
+    assert progress["hand_to_part_m"]["lid"]["right"] == [0.5, 0.4, 0.3]
+    assert progress["state_changed"] == ["open"]
 
 
 def test_unknown_execution_is_never_replayed(tmp_path):
@@ -129,3 +231,25 @@ def test_shared_rpc_routes_each_round_to_its_own_slot(tmp_path):
     envs[0].chunk_step.assert_not_called()
     assert envs[1].chunk_step.call_count == 2
     assert [native.reset.call_count for native in envs] == [2, 2]
+
+
+def test_batch_stage_keeps_rows_and_terminal_flags_separate(tmp_path):
+    stages = [Mock(), Mock()]
+    facade = BehaviorEnvFacade(stages, env_config=tmp_path, stage_width=2)
+    stages[1].reset.return_value = {}, {}
+    facade.reset_batch(stage=1, instance_ids=[308, 310])
+    stages[1].reset.assert_called_once_with(instance_ids=[308, 310])
+
+    done = np.array([[True], [False]])
+    stages[1].chunk_step.return_value = [{}], done * 1., done, ~done, [{}]
+    actions = np.arange(46).reshape(2, 1, 23)
+    for _ in range(2):
+        _, _, terms, _, _ = facade.chunk_step_batch(stage=1, actions=actions)
+        np.testing.assert_array_equal(terms, done)
+    np.testing.assert_array_equal(stages[1].chunk_step.call_args.args[0], actions)
+    stages[0].chunk_step.assert_not_called()
+
+    stages[1].get_scene_state.return_value = {"task_descriptions": ["radio", "radio"]}, {}
+    obs, _ = facade.get_scene_state(slot=3)
+    stages[1].get_scene_state.assert_called_once_with(1)
+    assert obs["task_descriptions"] == ["radio"]

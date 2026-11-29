@@ -59,7 +59,7 @@ PI05_EMBODIMENTS: dict[str, dict] = {
             "config_name": "pi05_behavior",
             "mode": "vla",
             "discrete_state_input": True,
-            "torch_compile": False,
+            "torch_compile": True,
             "num_images_in_input": 3,
             "action_chunk": 32,
             "action_env_dim": 23,
@@ -276,6 +276,12 @@ class Pi05VLAFacade(BaseVLAFacade):
         mode = (options or {}).get("mode", "eval")
         with torch.no_grad():
             actions, _ = self._model.predict_action_batch(obs, mode=mode)
+        if self._embodiment == "behavior" and len(obs["states"]) > 1:
+            logger.info(
+                "BEHAVIOR PT50 prediction states=%s actions=%s",
+                tuple(np.shape(obs["states"])),
+                tuple(actions.shape),
+            )
         return (
             actions.detach().cpu().numpy()
             if (

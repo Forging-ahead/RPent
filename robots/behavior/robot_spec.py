@@ -79,6 +79,7 @@ def _add_cli_args(parser: ArgumentParser, use_dashboard: bool) -> None:
     parser.add_argument("--env-endpoint", help="Connect to a running BEHAVIOR Env RPC.")
     parser.add_argument("--env-slot", type=int, default=0, help="Shared Env RPC slot.")
     parser.add_argument("--instance-id", type=int, help="Cached instance to reset to.")
+    parser.add_argument("--disable-move-to", action="store_true", help="Hide move_to from the planner.")
     add_am_args(parser, platform="behavior")
 
 
@@ -215,7 +216,7 @@ def _init_runtime(
         for name, start in starters.items()
         if name in selected
     }
-    runtime_kwargs: dict[str, Any] = {}
+    runtime_kwargs: dict[str, Any] = {"enable_move_to": not args.disable_move_to}
     for name, (daemon, rpc) in pending.items():
         runtime_kwargs.update(
             try_wait_server(
