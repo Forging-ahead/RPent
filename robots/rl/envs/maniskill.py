@@ -656,6 +656,20 @@ class ManiSkillRLPrimitives(RecordedPerception):
         else:
             action = next(iter(self.arms.values())).last[None, :]
         native = self.env.scene.unwrapped
+        # ManiSkill drawing tasks (DrawSVG-v1 / DrawTriangle-v1) pre-allocate fixed
+        # `dots` / `dots_dist` ink buffers and raise IndexError if `draw_step`
+        # exceeds them under an extended max_episode_steps budget.
+        draw_step = getattr(native, "draw_step", None)
+        if draw_step is not None:
+            dots = getattr(native, "dots", None)
+            cap = len(dots) if dots is not None else None
+            dots_dist = getattr(native, "dots_dist", None)
+            if dots_dist is not None and getattr(dots_dist, "ndim", 0) >= 2:
+                dist_cap = int(dots_dist.shape[1])
+                cap = min(cap, dist_cap) if cap is not None else dist_cap
+            if cap is not None and int(draw_step) >= cap:
+                self.truncated = not self.terminated
+                return
         mode = native.obs_mode
         try:
             if not self.record_artifacts:
