@@ -20,6 +20,22 @@ import pytest
 from components.models.openpi.client import Pi05VLAClient
 
 
+def test_behavior_predict_batch_keeps_both_action_rows_in_one_request():
+    actions = np.arange(2 * 32 * 23).reshape(2, 32, 23)
+    rpc = Mock(call=Mock(return_value=actions))
+    client = Pi05VLAClient(rpc, embodiment="behavior")
+    obs = {
+        "main_images": np.zeros((2, 4, 5, 3), np.uint8),
+        "wrist_images": np.zeros((2, 2, 4, 5, 3), np.uint8),
+        "states": np.zeros((2, 61), np.float32),
+        "task_descriptions": ["first", "second"],
+    }
+    np.testing.assert_array_equal(client.predict_batch(obs), actions)
+    rpc.call.assert_called_once_with("vla.predict", args=(obs, None), timeout_s=120.0)
+    with pytest.raises(ValueError, match="predict_batch"):
+        client.predict(obs)
+
+
 @pytest.mark.parametrize(
     "embodiment,field,shape",
     [
