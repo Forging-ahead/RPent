@@ -116,6 +116,7 @@ def _parse_config(args: Namespace) -> RunConfig:
             **identity,
             "task": identity["task"].replace("_", " "),
             "memory_dir": str(Path(memory_dir).expanduser().resolve()),
+            "enable_move_to": not args.disable_move_to,
         },
         task_desc=identity,
     )

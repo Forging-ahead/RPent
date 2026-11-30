@@ -49,10 +49,11 @@ def dump_state(
         summary["eef_xyz_base_m"] = {
             arm: obs["states"][0, section].tolist() for arm, section in EEF_XYZ.items()
         }
-    images = (
+    artifacts = (
         ("head.png", obs["main_images"][0]),
         ("left_wrist.png", obs["wrist_images"][0, 0]),
         ("right_wrist.png", obs["wrist_images"][0, 1]),
+        ("robot_state.npy", obs["states"][0]),
     )
     with state.record_step(
         state=summary,
@@ -62,9 +63,9 @@ def dump_state(
         result=result,
         elapsed_s=elapsed_s,
     ) as step:
-        for name, image in images:
-            state.save(name, image)
-        state.save("robot_state.npy", obs["states"][0])
+        for name, value in artifacts:
+            if state.save(name, value, step=step) is None:
+                raise OSError(f"could not save observation artifact: {name}")
 
     return state.get(step)
 

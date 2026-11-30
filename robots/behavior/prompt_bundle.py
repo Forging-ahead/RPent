@@ -27,16 +27,20 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
             "Stop on termination, truncation, or unknown execution. Use the tools listed for this run. "
             "Choose the object or part needed next. Query its pose. When hand_to_part_m is available, "
             "compare the latest value for each wrist. Choose a free hand with a clear path in the "
-            "camera views. Let vla_act() approach a distant target while the gap closes. Use a "
-            "short arm correction when progress stalls near the target. After each correction, "
-            "compare the selected wrist's gap to that part before and after. If alignment worsens, "
+            "camera views. Let vla_act() approach a distant target while the gap closes."
+        ),
+        "MOTION": (
+            "When progress stalls near the target, use move_to once to align the fingers. "
+            "Compare the selected wrist's gap to that part before and after. If alignment worsens, "
             "reassess the approach. After ik_failed, use a whole-body block and remeasure before "
             "retrying. A new query at the same scene_step sees the same pose.\n"
             "Before handing control back to the VLA, check where BOTH wrists will start. If a free "
             "wrist is closing on a control that the task does not yet require, withdraw that wrist "
-            "with move_to when available. Pick a free path away from the control and verify the gap "
+            "with move_to. Pick a free path away from the control and verify the gap "
             "grew. If the next block takes the wrist back, locate the intended item again before "
-            "choosing another motion. "
+            "choosing another motion."
+        ),
+        "CONTACT": (
             "The VLA follows the original task; moving an arm cannot command the base to turn.\n"
             "When the wrist view shows the fingers lined up beside the intended surface, give the VLA "
             "one block to make contact and check the resulting object state. Watch the item "
@@ -46,6 +50,8 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
             "accessible opening part; verify opening, insertion and release before operating it."
         ),
     }
+    if variables and not variables.get("enable_move_to", True):
+        sections["MOTION"] = "Only vla_act() can move the robot in this run."
     if variables and variables.get("memory_dir"):
         path = Path(str(variables["memory_dir"])) / "global" / "GLOBAL_MEMORY.md"
         if path.is_file():

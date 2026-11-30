@@ -92,6 +92,7 @@ class BehaviorPrimitives:
             if not self.env.execution_unknown:
                 raise
             result = tool_error("execution_unknown", str(exc))
+            result.execution_uncertain = True
             result.data.update(requested_actions=len(actions), executed_actions=None)
             return result
         return ToolResult(

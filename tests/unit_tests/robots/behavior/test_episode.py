@@ -22,11 +22,12 @@ from components.models.openpi.client import Pi05VLAClient
 from components.sim.behavior.env_server import BehaviorEnvFacade
 from robots.behavior.env_client import BehaviorEnvClient
 from robots.behavior.primitives import BehaviorPrimitives
-from robots.behavior.robot_spec import finalize_run
+from robots.behavior.robot_spec import finalize_run, get_robot_spec
 from robots.behavior.toolkit import BehaviorToolkit
 from robots.behavior.tools import _object_progress, view_env_state
 from rpent.dashboard.events import DashboardEventSink
 from rpent.memory import MemoryManager
+from rpent.utils.config import get_memory_dir
 
 
 @pytest.mark.parametrize(
@@ -119,6 +120,7 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     for step in (1, 2):
         failed = toolkit.execute_tool("move_to", {"arm": "left", "xyz": [0.1, 0, 0]})
         assert failed.data["error"]["code"] == "ik_failed" and not failed.images
+        assert not failed.execution_uncertain
         receipt = toolkit.state.get(step).result
         assert json.loads(failed.to_text())["error"] == receipt["error"]
         assert receipt["error"]["ik_position_error_m"] == 0.04
@@ -172,6 +174,35 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     )
     env.reset()
     assert env.gripper_commands is None and not env.scene_views
+
+    native.get_scene_state.return_value = {**obs, "main_images": image + 2}, {}
+    fresh = toolkit.refresh_observation()
+    assert len(fresh.images) == 3 and fresh.images[0] != view.images[0]
+
+    # A directory at the next PNG path makes just the left-wrist write fail.
+    step = toolkit.state.latest_step
+    toolkit.state.artifact_path("left_wrist.png", step=step + 1).mkdir()
+    failed = toolkit.execute_tool("vla_act", {})
+    assert failed.is_error and failed.execution_uncertain
+    assert toolkit.state.latest_step == step
+    assert "left_wrist.png" in failed.data["state_capture_error"]
+
+    env.reset()
+    native.chunk_step = Mock(side_effect=TimeoutError("lost acknowledgement"))
+    unknown = toolkit.execute_tool("vla_act", {})
+    assert unknown.execution_uncertain and unknown.data["executed_actions"] is None
+    native.chunk_step.assert_called_once()
+    previous = toolkit.state.latest_step
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        toolkit.refresh_observation()
+    assert toolkit.state.latest_step == previous
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_move_to_prompt_matches_availability(enabled):
+    variables = {"enable_move_to": enabled, "memory_dir": get_memory_dir("behavior")}
+    prompt = get_robot_spec().prompts.render("system", variables=variables)
+    assert "MEMORY" in prompt and ("move_to" in prompt) == enabled
 
 
 @pytest.mark.parametrize(
