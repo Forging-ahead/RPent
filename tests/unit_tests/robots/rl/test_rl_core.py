@@ -1577,3 +1577,48 @@ def test_execute_actions_still_breaks_on_move_partial_and_error(monkeypatch):
     assert res_err["status"] == "stopped"
     assert res_err["executed_count"] == 1
     assert res_err["stop_reason"] == "gripper_fault"
+
+
+def test_prompt_optimizations_and_deduplication_across_all_envs():
+    from robots.rl.envs.registry import ENV_SPECS
+    from robots.rl.toolkit import render_prompts
+
+    fixed_base_envs = ("libero", "robotwin", "robodojo", "robolab", "metaworld", "maniskill")
+
+    for env_name in ENV_SPECS:
+        sys_prompt, _ = render_prompts(env_name, reasoning=True, include_jaw_mm=True)
+        # P0: no stale 500-step hardcoding anywhere
+        assert "500 native steps" not in sys_prompt
+        # P0: anti-truncation constraint against lengthy rotation-matrix derivations
+        assert "lengthy manual rotation-matrix derivations" in sys_prompt
+        # P1: single-copy compaction & no duplicated Action interface boilerplate
+        assert sys_prompt.count("compaction") == 1
+        assert "Action interface:" not in sys_prompt
+        assert "Perception does not advance physics." in sys_prompt
+        # reasoning=False strips both reasoning guidance sentences cleanly
+        sys_no_reason, _ = render_prompts(env_name, reasoning=False, include_jaw_mm=True)
+        assert "lengthy manual rotation-matrix derivations" not in sys_no_reason
+        assert "Call the next tool directly without reasoning or explanatory text." in sys_no_reason
+
+    # P1: mobile-base frame-change prose lives only in robocasa
+    for env_name in fixed_base_envs:
+        sys_prompt, _ = render_prompts(env_name, reasoning=True)
+        assert "mobile base" not in sys_prompt.lower()
+        assert "no base, lift" not in sys_prompt.lower()
+        assert "no exposed base or lift" not in sys_prompt.lower()
+        assert "no base or lift action" not in sys_prompt.lower()
+    robocasa_prompt, _ = render_prompts("robocasa", reasoning=True)
+    assert "Moving the base or lift changes the general-frame origin or heading" in robocasa_prompt
+
+    # P1: maniskill parity (Robot:, 0.4 cm from 0.004 metres, table_height_above_base_cm, conditional dual-arm)
+    ms_prompt, _ = render_prompts("maniskill", reasoning=True)
+    assert "Robot:" in ms_prompt
+    assert "table_height_above_base_cm" in ms_prompt
+    assert "0.4 cm" in ms_prompt
+    assert "When two arms are present," in ms_prompt
+
+    # P2: metaworld uniform Robot: prefix and no duplicated general.md axis/opening boilerplate
+    mw_prompt, _ = render_prompts("metaworld", reasoning=True)
+    assert "You control a fixed-base" not in mw_prompt
+    assert "Robot: one fixed-base 4-DoF Sawyer arm" in mw_prompt
+    assert "pass xyz only to move_to" in mw_prompt

@@ -364,24 +364,22 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     sections = [(prompts / name).read_text().strip() for name in names]
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(
-            "Reason briefly about the next decision using observations, not hypothetical completed actions.",
+            "Reason briefly about the next decision using observations, not hypothetical completed actions. "
+            "Do not write out lengthy manual rotation-matrix derivations or repeated geometric algebra in a single turn; "
+            "instead issue a safe, small corrective action and refine from the measured observation.",
             "Call the next tool directly without reasoning or explanatory text.",
         )
     limit = variables.get("max_actions_per_call", 3)
     action_lines = [
-        f"Action interface: execute_actions takes one to {limit} physical items in order, including single-item lists, plus an optional observe parameter (\"none\", \"all\", or one declared camera name; default \"none\").",
-        "Read each measured result and final_state. Motion partial, gripper timeout, error or terminal stops the remaining items; set_gripper contact partial (blocked/opening_differs/binary_gripper) continues to the next item in the batch.",
+        f"Batch limit: execute_actions accepts 1 to {limit} ordered physical items per call. "
         "The coordinates block is provided at episode start and whenever frame_version changes.",
     ]
     if variables.get("include_jaw_mm", False):
         action_lines.append(
-            "jaw_mm reports the measured physical inner clearance between the two gripper pads in millimetres; compare it with object size_xyz_cm to help judge whether an object is held."
+            "jaw_mm reports the measured physical inner clearance between the two gripper pads in millimetres; "
+            "compare it with object size_xyz_cm to help judge whether an object is held."
         )
     sections.append(" ".join(action_lines))
-    sections.append(
-        "Older reasoning or camera images may be removed from the conversation. "
-        "Use a new view when you need pixels absent from the current history."
-    )
     return CENTIMETERS.description("\n\n".join(sections), strip_examples=False)
 
 
