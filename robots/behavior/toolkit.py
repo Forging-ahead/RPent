@@ -62,15 +62,44 @@ class BehaviorToolkit(Toolkit):
     def get_env_state(
         self, *, command: dict[str, Any], result: dict[str, Any], elapsed_s: float
     ) -> ToolResult:
-        """Return the observation produced by a successful action."""
+        """Record the tool receipt and attach only a confirmed observation."""
         if result.get("error") is not None:
-            return ToolResult(
-                data={**result, "execution_unknown": self._env.execution_unknown}
+            previous = self.state.get(-1)
+            # These checks reject the call before any control is sent.
+            error = result["error"]
+            if isinstance(error, dict) and error.get("code") in (
+                "episode_ended",
+                "unsupported_state",
+            ):
+                result = {**result, "requested_actions": 0, "executed_actions": 0}
+            known_stop = (
+                result.get("executed_actions") == 0 and not self._env.execution_unknown
             )
+            observation_step = None
+            if known_stop:
+                observation_step = (previous.result or {}).get(
+                    "observation_step", previous.step_idx
+                )
+            data = {
+                "requested_actions": None,
+                "executed_actions": None,
+                **result,
+                "execution_unknown": self._env.execution_unknown,
+                "observation_step": observation_step,
+            }
+            with self.state.record_step(
+                state=previous.state if known_stop else {},
+                terminated=self._env.terminated,
+                truncated=self._env.truncated,
+                command=command,
+                result=data,
+                elapsed_s=elapsed_s,
+            ) as step:
+                return ToolResult(data={**data, "step": step})
         record = dump_state(
             self._env, self.state, command=command, result=result, elapsed_s=elapsed_s
         )
-        return view_env_state(step=record.step_idx, state=self.state)
+        return view_env_state(step=record.step_idx, state=self.state, env=self._env)
 
     def solved(self) -> bool:
         """Use the latest confirmed native environment success flag."""

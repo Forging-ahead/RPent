@@ -14,6 +14,7 @@
 
 """Agent-side RPC client for BEHAVIOR."""
 
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -42,6 +43,8 @@ class BehaviorEnvClient(BaseEnvClient):
         self._slot = slot
         self._instance_id = instance_id
         self.scene_views: dict[int, dict] = {}
+        self.image_lock = Lock()
+        self.last_image_step = -1
         self.gripper_commands: np.ndarray | None = None
         super().__init__(
             client, expected_meta=expected_meta, reset_on_connect=reset_on_connect
@@ -57,6 +60,8 @@ class BehaviorEnvClient(BaseEnvClient):
         )
         self.gripper_commands = None
         self.scene_views.clear()
+        with self.image_lock:
+            self.last_image_step = -1
         self.terminated = self.truncated = self.execution_unknown = False
         return self.last_obs, self.last_info
 
@@ -87,6 +92,17 @@ class BehaviorEnvClient(BaseEnvClient):
             timeout_s=self._TIMEOUT_S["env.chunk_step"],
         )
         self.last_obs, _, self.terminated, self.truncated, self.last_info = result
-        self.gripper_commands = np.asarray(flat_actions)[-1, [14, 22]].copy()
+        executed = self.last_info.get("executed_actions")
+        if executed is None:  # Older servers omit the applied block length.
+            self.gripper_commands = None
+        else:
+            count = int(executed[0])
+            if not 0 <= count <= len(flat_actions):
+                raise ValueError(f"Invalid executed action count: {count}")
+            self.last_info["executed_actions"] = count
+            if count:
+                self.gripper_commands = np.asarray(flat_actions)[
+                    count - 1, [14, 22]
+                ].copy()
         self.execution_unknown = False
         return tuple(result)

@@ -83,9 +83,27 @@ class BehaviorPrimitives:
         self.model = model
         self._check_cancelled = check_cancelled
 
+    def _execute(self, actions: np.ndarray) -> ToolResult:
+        self._check_cancelled()
+        try:
+            _, reward, _, _, info = self.env.chunk_step(actions)
+        except Exception as exc:
+            if not self.env.execution_unknown:
+                raise
+            result = tool_error("execution_unknown", str(exc))
+            result.data.update(requested_actions=len(actions), executed_actions=None)
+            return result
+        return ToolResult(
+            data={
+                "requested_actions": len(actions),
+                "executed_actions": info.get("executed_actions"),
+                "reward": reward,
+            }
+        )
+
     @tool
     def vla_act(self) -> ToolResult:
-        """Execute one visual policy block. Use it for contact after a reached waypoint or to reposition after IK failure."""
+        """Run one whole-body block of the original task policy. Either hand can move. Inspect both wrists before resuming."""
         if self.env.execution_unknown:
             return tool_error(
                 "execution_unknown", "The last execution could not be confirmed."
@@ -93,10 +111,7 @@ class BehaviorPrimitives:
         if self.env.terminated or self.env.truncated:
             return tool_error("episode_ended", "The environment episode has ended.")
 
-        actions = self.model.predict(self.env.last_obs)
-        self._check_cancelled()
-        _, reward, _, _, _ = self.env.chunk_step(actions)
-        return ToolResult(data={"requested_actions": len(actions), "reward": reward})
+        return self._execute(self.model.predict(self.env.last_obs))
 
     @tool
     def move_to(
@@ -107,13 +122,15 @@ class BehaviorPrimitives:
     ) -> ToolResult:
         """Make one short free-space correction with the current wrist orientation and fixed torso.
 
-        The gripper keeps its current command. A reached waypoint confirms wrist alignment.
-        Use vla_act() next in an active episode and observe the object to verify grasp or release.
+        The base stays still and the gripper keeps its current command. Reached reports wrist alignment.
+        Approach the intended surface or withdraw a free wrist from unintended contact.
+        Before switching to the VLA, check clearance at the other wrist as well as the selected one.
 
         Args:
             arm: Free hand with a clear approach. Keep a supporting hand still.
             xyz: Absolute [x, y, z] in robot-base metres from the latest observation.
-                Choose a nearby waypoint that reduces the 3D gap to the part and leaves clearance for contact.
+                For final alignment, add a small offset (typically 0.05 to 0.10 m total) to the current wrist xyz.
+                If the part is still far away, use vla_act() to change the base or torso pose first.
         """
         if self.env.execution_unknown:
             return tool_error(
@@ -133,10 +150,12 @@ class BehaviorPrimitives:
         start = left if arm == "left" else right
         joints = _solve_arm_ik(arm, start, trunk, target - state[hand])
         if joints is None:
-            return tool_error(
+            result = tool_error(
                 "ik_failed",
                 "No joint solution for the requested hand position and orientation.",
             )
+            result.data.update(requested_actions=0, executed_actions=0)
+            return result
 
         grips = self.env.gripper_commands
         if grips is None:
@@ -151,21 +170,19 @@ class BehaviorPrimitives:
         moving = slice(7, 14) if arm == "left" else slice(15, 22)
         actions[:ramp, moving] = np.linspace(start, joints, ramp + 1)[1:]
         actions[ramp:, moving] = joints
-        self._check_cancelled()
-        obs, reward, _, _, _ = self.env.chunk_step(actions)
-        final_state = obs["states"][0]
+        result = self._execute(actions)
+        if result.is_error:
+            return result
+        final_state = self.env.last_obs["states"][0]
         final = final_state[hand]
         distance = float(np.linalg.norm(final - target))
         quat = slice(hand.stop, hand.stop + 4)
         before, after = Rotation.from_quat([state[quat], final_state[quat]])
         angle_deg = float(np.degrees((after * before.inv()).magnitude()))
-        return ToolResult(
-            data={
-                "reached": distance <= 0.01 and angle_deg <= 5.0,
-                "final_eef_xyz": final.tolist(),
-                "final_dist_m": distance,
-                "orientation_error_deg": angle_deg,
-                "requested_actions": len(actions),
-                "reward": reward,
-            }
+        result.data.update(
+            reached=distance <= 0.01 and angle_deg <= 5.0,
+            final_eef_xyz=final.tolist(),
+            final_dist_m=distance,
+            orientation_error_deg=angle_deg,
         )
+        return result

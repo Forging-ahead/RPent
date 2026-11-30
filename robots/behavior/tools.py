@@ -15,10 +15,10 @@
 """Capture public BEHAVIOR observations using RPent's step store."""
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-import imageio.v3 as iio
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -119,17 +119,23 @@ def view_env_state(
     state: EnvState | Path,
     env: BehaviorEnvClient | None = None,
 ) -> ToolResult:
-    """Read a recorded step or observe the live scene in robot-base metres.
+    """Call without arguments for the latest recorded state and any new head and wrist images.
+
+    At reset this shows all three cameras. Pass step explicitly to see an image again.
+    A live category query returns measurements in robot-base metres. scene_step is the
+    simulator clock; recorded_image_step identifies the latest saved view for replay.
+    Each hand_to_part_m list gives 3D distances in scene_steps order, oldest first.
+    Use the last distance for current clearance and pose[:3] for xyz.
+    moving_with_hand can be unknown when the observation history is insufficient.
 
     Args:
-        category: Filter the live scene by category and include recent progress.
-        step: Recorded index (0 = reset, -1 = latest). Omit for a live observation.
+        category: Query live object poses and recent progress as data only. Omit step.
+        step: Replay head and wrist images at a recorded index (0 = reset, -1 = latest).
     """
-    if step is not None:
-        if category is not None:
-            return ToolResult(
-                data={"error": "Use category for live observations. Omit step."}
-            )
+    if category is None:
+        replay = step is not None or env is None
+        step = -1 if step is None else step
+        steps = None
         try:
             if isinstance(state, Path):
                 # A completed session keeps its manifest and artifacts on disk.
@@ -140,8 +146,26 @@ def view_env_state(
                 state = EnvState(state)
             else:
                 record = state.get(step)
+            image_step = (record.result or {}).get("observation_step", record.step_idx)
+            artifacts = record.artifacts
+            if image_step is not None and image_step != record.step_idx:
+                artifacts = (
+                    steps[image_step]["artifacts"]
+                    if steps is not None
+                    else state.get(image_step).artifacts
+                )
         except (LookupError, ValueError, FileNotFoundError) as exc:
             return ToolResult(data={"error": f"state step not available: {exc}"})
+        images = []
+        with env.image_lock if env is not None else nullcontext():
+            if image_step is not None and (replay or image_step > env.last_image_step):
+                images = [
+                    state.load_bytes(name, step=image_step)
+                    for name in ("head.png", "left_wrist.png", "right_wrist.png")
+                    if name in artifacts and state.exists(name, step=image_step)
+                ]
+                if images and env is not None:
+                    env.last_image_step = max(env.last_image_step, image_step)
         return ToolResult(
             data={
                 **(record.result or {}),
@@ -158,14 +182,16 @@ def view_env_state(
                     "elapsed_s": record.elapsed_s,
                 },
             },
-            images=[
-                state.load_bytes(name, step=record.step_idx)
-                for name in ("head.png", "left_wrist.png", "right_wrist.png")
-                if name in record.artifacts and state.exists(name, step=record.step_idx)
-            ],
+            images=images,
+        )
+    if step is not None:
+        return ToolResult(
+            data={"error": "Use category for live observations. Omit step."}
         )
     if env is None:
-        return ToolResult(data={"error": "Specify a step to read a saved session."})
+        return ToolResult(
+            data={"error": "A category query requires a live environment."}
+        )
     obs, scene = env.get_scene_state()
     objects = scene["objects"]
     if category:
@@ -182,8 +208,11 @@ def view_env_state(
             "truncated": env.truncated,
         },
         "pose_format": "robot base: [x_m, y_m, z_m, qx, qy, qz, qw]",
-        "camera_order": ["head", "left_wrist", "right_wrist"],
     }
+    if isinstance(state, EnvState) and (record := state.latest_record()) is not None:
+        data["recorded_image_step"] = (record.result or {}).get(
+            "observation_step", record.step_idx
+        )
     if proprio.shape == (61,):
         data["hands"] = {
             arm: {
@@ -204,9 +233,4 @@ def view_env_state(
             data["progress"] = {
                 name: _object_progress(recent, name) for name in matches
             }
-    images = [obs["main_images"][0], *obs["wrist_images"][0]]
-    return ToolResult(
-        data=data,
-        images=[iio.imwrite("<bytes>", im, extension=".png") for im in images],
-        text_indent=None,
-    )
+    return ToolResult(data=data, text_indent=None)

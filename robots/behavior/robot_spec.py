@@ -235,14 +235,18 @@ def _init_runtime(
 def finalize_run(context: RunFinalizationContext) -> Path:
     """Write the native episode result separately from the planner transcript."""
     metrics = context.environment_metrics
+    ended = not metrics.get("execution_unknown") and (
+        metrics.get("terminated") or metrics.get("truncated")
+    )
+    success = context.environment_success if ended else None
     return write_json_atomic(
         context.output_dir / "result.json",
         {
             **context.task_desc,
             **metrics,
-            "success": None
-            if metrics.get("execution_unknown")
-            else context.environment_success,
+            "success": success,
+            "environment_result_available": success is not None,
+            "agent_error_present": context.agent_error is not None,
             "planner": context.planner,
             "model": context.model,
             "error": context.agent_error,

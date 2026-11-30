@@ -25,20 +25,22 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
     sections = {
         "CONTROL": (
             "Stop on termination, truncation, or unknown execution. Use the tools listed for this run. "
-            "Use vla_act() for approach, changes of posture, and contact. "
-            "If two VLA blocks stall, call view_env_state for the target category. Read "
-            "hand_to_part_m oldest to newest and protect the hand identified by moving_with_hand. "
-            "When move_to is available, use it once if a free hand can close a short, clear "
-            "3D gap from this observation. If the gap is still shrinking, continue with the VLA.\n"
-            "After any move_to attempt in an active episode, make vla_act() the next motion. "
-            "Use it for contact after reached=true and for repositioning after ik_failed. "
-            "Then observe the target category again. Use the new part and hand poses to decide "
-            "whether a different correction is needed.\n"
-            "For multi-stage tasks, verify the object state required by the next action. "
-            "Before transport, look for the object moving with the hand. Before insertion, "
-            "check the opening is accessible. After release, observe whether the object stays "
-            "in the destination as the hand withdraws. Operate a device once its required "
-            "contents are in place. If evidence is missing, work on the earliest unconfirmed stage."
+            "Track the next required change, which hand is free, and what the last motion did to "
+            "the item. Near contact or a control, issue one motion call at a time. Read its receipt "
+            "and fresh camera views before choosing the next motion. Use the head view for the "
+            "item and both wrist views for contact. At a distant "
+            "target, let vla_act() continue while the robot closes the gap. If an arm reaches its "
+            "limit, measure the target again after a change of base or torso pose before trying IK.\n"
+            "Before handing control back to the VLA, check where BOTH wrists will start. If a free "
+            "wrist is closing on a control that the task does not yet require, withdraw that wrist "
+            "with move_to when available. Recheck its clearance even after moving the other arm. "
+            "Then look for progress toward the intended item: a retreat alone advances no grasp. "
+            "The VLA follows the original task; moving an arm cannot command the base to turn.\n"
+            "When the fingers meet the intended surface, let the VLA establish contact. Watch the item "
+            "through lift and the first transport block. If it descends toward its support, check the "
+            "wrist and item together before another block. If they separate, reacquire at a visible "
+            "grasp surface. Preserve a confirmed hold. At a closed destination, use a free hand for an "
+            "accessible opening part; verify opening, insertion and release before operating it."
         ),
     }
     if variables and variables.get("memory_dir"):
@@ -50,4 +52,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
 
 def user_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
     """Supply the configured task and scene identity."""
-    return {"TASK": "Complete {{task}} in BEHAVIOR instance {{instance}}."}
+    return {
+        "TASK": "Complete {{task}} in BEHAVIOR instance {{instance}}. "
+        "Start with view_env_state() to read the instruction and see the three camera views."
+    }

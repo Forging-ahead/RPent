@@ -128,7 +128,12 @@ class BehaviorEnvFacade(BaseEnvFacade):
         frames, rewards, terms, truncs, infos = env.chunk_step(actions)
         if not frames or frames[-1] is None:
             raise RuntimeError("RLinf returned no final observation.")
-        result = to_numpy_tree((frames[-1], rewards, terms, truncs, infos[-1]))
+        # RLinf returns one reward per applied control, including a clipped final block.
+        info = {
+            **infos[-1],
+            "executed_actions": np.full(self._stage_width, rewards.shape[1]),
+        }
+        result = to_numpy_tree((frames[-1], rewards, terms, truncs, info))
         self._ended[stage] = False
         return result
 

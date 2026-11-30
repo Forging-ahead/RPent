@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from unittest.mock import Mock
 
 import numpy as np
@@ -20,11 +21,33 @@ import pytest
 from robots.behavior.env_client import BehaviorEnvClient
 from robots.behavior.env_server import BehaviorEnvFacade
 from robots.behavior.primitives import BehaviorPrimitives
+from robots.behavior.robot_spec import finalize_run
 from robots.behavior.toolkit import BehaviorToolkit
 from robots.behavior.tools import _object_progress, view_env_state
 from rpent.dashboard.events import DashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.robots.components.pi05_vla_client import Pi05VLAClient
+
+
+@pytest.mark.parametrize(
+    ("ended", "error", "expected"),
+    [(False, "connection error", None), (True, None, False)],
+)
+def test_only_native_terminal_is_scored(tmp_path, ended, error, expected):
+    context = Mock(
+        output_dir=tmp_path,
+        task_desc={},
+        stats={},
+        planner="api",
+        model="test",
+        environment_metrics={"truncated": ended},
+        environment_success=False,
+        agent_error=error,
+    )
+    result = json.loads(finalize_run(context).read_text())
+    assert result["success"] is expected
+    assert result["environment_result_available"] is ended
+    assert result["agent_error_present"] is bool(error)
 
 
 def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
@@ -61,7 +84,7 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     )
     env = BehaviorEnvClient(rpc, expected_meta={"env_config": str(tmp_path)})
     model_rpc = Mock()
-    model_rpc.call.return_value = np.arange(46, dtype=np.float32).reshape(1, 2, 23)
+    model_rpc.call.return_value = np.arange(69, dtype=np.float32).reshape(1, 3, 23)
     model = Pi05VLAClient(model_rpc, embodiment="behavior")
     dashboard = Mock(spec=DashboardEventSink)
     toolkit = BehaviorToolkit(
@@ -82,15 +105,26 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     native.get_scene_state.return_value = obs, {"objects": objects, "scene_step": 0}
     previous = toolkit.state.latest_record()
     view = toolkit.execute_tool("view_env_state", {})
-    assert not view.is_error and view.data["scene_step"] == 0 and len(view.images) == 3
-    assert "\n" not in view.to_text()
+    assert not view.is_error and view.data["step"] == 0 and len(view.images) == 3
+    assert not toolkit.execute_tool("view_env_state", {}).images
     assert toolkit.state.latest_record() == previous
     filtered = toolkit.execute_tool("view_env_state", {"category": "radio"})
-    assert filtered.data["objects"] == objects
+    assert filtered.data["objects"] == objects and not filtered.images
+    assert filtered.data["scene_step"] == filtered.data["recorded_image_step"] == 0
     assert list(env.scene_views) == [0]
+    monkeypatch.setattr("robots.behavior.primitives._solve_arm_ik", lambda *args: None)
+    for step in (1, 2):
+        failed = toolkit.execute_tool("move_to", {"arm": "left", "xyz": [0.1, 0, 0]})
+        assert failed.data["error"]["code"] == "ik_failed" and not failed.images
+        receipt = toolkit.state.get(step).result
+        assert receipt["requested_actions"] == receipt["executed_actions"] == 0
+        assert receipt["observation_step"] == 0
+    assert toolkit.execute_tool("view_env_state", {"step": 2}).images == view.images
     native.chunk_step.assert_not_called()
     result = toolkit.execute_tool("vla_act", {})
     assert not result.is_error and result.data["episode_length"] == 1
+    assert result.data["requested_actions"] == 3
+    assert result.data["executed_actions"] == 2
     assert result.data["truncated"] and not result.data["terminated"]
     assert len(result.images) == 3 and toolkit.solved()
     wire = model_rpc.call.call_args.kwargs["args"][0]
@@ -100,12 +134,12 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     np.testing.assert_array_equal(
         native.chunk_step.call_args.args[0], model_rpc.call.return_value
     )
-    record = toolkit.state.get(1)
+    record = toolkit.state.get(3)
     assert record.command == {"action": "vla_act"}
     assert result.data["log"] == {
         "command": record.command, "result": record.result, "elapsed_s": record.elapsed_s
     }
-    for index in (0, 1, -1):
+    for index in (3, -1, 0):
         saved = toolkit.execute_tool("view_env_state", {"step": index})
         expected = toolkit.state.get(index)
         assert saved.data["step"] == expected.step_idx
@@ -118,11 +152,14 @@ def test_toolkit_dispatches_vla_through_env_rpc_and_records_observation(
     assert archived.images == view.images and archived.data["step"] == 0
     historical = toolkit.execute_tool("view_env_state", {"step": 0, "category": "radio"})
     assert historical.is_error
-    assert native.get_scene_state.call_count == 2
+    assert not toolkit.execute_tool("view_env_state", {}).images
+    assert native.get_scene_state.call_count == 1
     assert toolkit.state.latest_record() == record
     assert toolkit.execute_tool("vla_act", {}).is_error
     native.chunk_step.assert_called_once()
-    np.testing.assert_equal(env.gripper_commands, model_rpc.call.return_value[0, -1, [14, 22]])
+    np.testing.assert_equal(
+        env.gripper_commands, model_rpc.call.return_value[0, 1, [14, 22]]
+    )
     env.reset()
     assert env.gripper_commands is None and not env.scene_views
 
@@ -148,7 +185,9 @@ def test_move_to_submits_only_selected_arm_and_reads_actual_pose(
     monkeypatch.setattr("robots.behavior.primitives._solve_arm_ik", solve)
     motion = BehaviorPrimitives(env, Mock(), Mock())
     target = [0.03, 0, 0]
-    assert motion.move_to(arm=arm, xyz=target).is_error
+    rejected = motion.move_to(arm=arm, xyz=target)
+    assert rejected.data["error"]["code"] == "ik_failed"
+    assert rejected.data["requested_actions"] == rejected.data["executed_actions"] == 0
     env.chunk_step.assert_not_called()
     result = motion.move_to(arm=arm, xyz=target)
     assert not result.data["reached"] and result.data["final_dist_m"] == pytest.approx(
