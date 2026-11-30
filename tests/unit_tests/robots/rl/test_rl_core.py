@@ -1378,3 +1378,202 @@ def test_worker_open_gates_jaw_mm_prompt_for_gripperless_maniskill(monkeypatch):
         opened = host.open({"task": {"task_name": "DrawSVG-v1", "seed": 0}, "include_jaw_mm": True})
         assert ("jaw_mm" in opened["system_prompt"]) is has_gripper
         host.close()
+
+
+def test_no_finish_tool_and_ironclad_completion_prompt_across_all_envs():
+    from robots.rl.envs.registry import ENV_SPECS
+    from robots.rl.toolkit import episode_tools, openai_tool_schemas, render_prompts
+
+    for env_name in ENV_SPECS:
+        sys_prompt, _ = render_prompts(env_name, include_jaw_mm=True)
+        assert "A final reply ends an unfinished task." not in sys_prompt
+        assert "NEVER stop calling tools" in sys_prompt
+        assert "has NOT yet met the native success criteria" in sys_prompt
+        tool_names = {
+            t["function"]["name"]
+            for t in openai_tool_schemas(episode_tools(None, env_name))
+        }
+        assert "finish" not in tool_names
+        assert {"view_env", "segment", "back_project", "execute_actions"} <= tool_names
+
+
+@pytest.mark.parametrize(
+    "gripper_reason, should_continue",
+    [
+        ("blocked", True),
+        ("opening_differs", True),
+        ("binary_gripper", True),
+        ("max_steps", False),
+    ],
+)
+def test_execute_actions_gripper_partial_continuation_policy(
+    monkeypatch, gripper_reason, should_continue
+):
+    from robots.rl.geometry import Coordinates
+    from robots.rl.perception import RecordedPerception
+    from robots.rl.toolkit import RLToolkit
+    from rpent.tools import ToolResult
+
+    class _FakeEnv:
+        def get_task_language(self):
+            return "pick and lift cube"
+
+    class _FakePrimitives(RecordedPerception):
+        cameras = ("agentview",)
+
+        def __init__(self, **kwargs):
+            self._init_perception(**kwargs)
+            self.coordinates = Coordinates(
+                origin=np.zeros(3), rotation=np.eye(3), table_height_m=0.0, version=0
+            )
+            self.calls = []
+
+        def native_success(self):
+            return False
+
+        def robot_state(self):
+            return {
+                "pose": {"xyz": [0.1, 0.0, 0.2], "orientation_rpy": [3.14, 0.0, 0.0]},
+                "opening": 0.4,
+                "env_steps": self.env_steps,
+            }
+
+        def capture(self, camera):
+            rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+            world = np.ones((16, 16, 3), dtype=np.float32)
+            return rgb, world, {"height": 16, "width": 16}
+
+        def set_gripper(self, opening: float):
+            self.calls.append(("set_gripper", opening))
+            self.env_steps += 5
+            return ToolResult(
+                data={
+                    "status": "partial",
+                    "reason": gripper_reason,
+                    "opening_error": -0.4,
+                    "env_steps": 5,
+                }
+            )
+
+        def move_to(self, xyz=None, orientation_rpy=None):
+            self.calls.append(("move_to", xyz))
+            self.env_steps += 5
+            return ToolResult(
+                data={
+                    "status": "reached",
+                    "env_steps": 5,
+                    "position_error_m": 0.001,
+                    "rotation_error_rad": 0.0,
+                }
+            )
+
+    monkeypatch.setattr("robots.rl.toolkit.primitive_owner", lambda _: _FakePrimitives)
+    tk = RLToolkit(
+        environment="libero",
+        runtime_kwargs={
+            "env": _FakeEnv(),
+            "sam3_client": None,
+            "max_episode_steps": 10000,
+        },
+    )
+    res = tk.execute_tool(
+        "execute_actions",
+        {
+            "actions": [
+                {"action": "set_gripper", "opening": 0.0},
+                {"action": "move_to", "xyz": [10.0, 0.0, 35.0]},
+            ]
+        },
+    ).data
+    if should_continue:
+        assert res["status"] == "completed"
+        assert res["executed_count"] == 2
+        assert res["stop_reason"] is None
+        assert res["results"][0]["status"] == "partial"
+        assert res["results"][0]["reason"] == gripper_reason
+        assert res["results"][1]["action"] == "move_to"
+        assert res["results"][1]["status"] == "reached"
+    else:
+        assert res["status"] == "stopped"
+        assert res["executed_count"] == 1
+        assert res["stop_reason"] == gripper_reason
+
+
+def test_execute_actions_still_breaks_on_move_partial_and_error(monkeypatch):
+    from robots.rl.geometry import Coordinates
+    from robots.rl.perception import RecordedPerception
+    from robots.rl.toolkit import RLToolkit
+    from rpent.tools import ToolResult
+
+    class _FakeEnv:
+        def get_task_language(self):
+            return "move test"
+
+    class _StallPrimitives(RecordedPerception):
+        cameras = ("agentview",)
+
+        def __init__(self, **kwargs):
+            self._init_perception(**kwargs)
+            self.coordinates = Coordinates(
+                origin=np.zeros(3), rotation=np.eye(3), table_height_m=0.0, version=0
+            )
+
+        def native_success(self):
+            return False
+
+        def robot_state(self):
+            return {
+                "pose": {"xyz": [0.1, 0.0, 0.2], "orientation_rpy": [3.14, 0.0, 0.0]},
+                "opening": 1.0,
+                "env_steps": self.env_steps,
+            }
+
+        def capture(self, camera):
+            rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+            world = np.ones((16, 16, 3), dtype=np.float32)
+            return rgb, world, {"height": 16, "width": 16}
+
+        def move_to(self, xyz=None, orientation_rpy=None):
+            self.env_steps += 5
+            return ToolResult(
+                data={"status": "partial", "reason": "stalled", "env_steps": 5}
+            )
+
+        def set_gripper(self, opening: float):
+            self.env_steps += 1
+            return ToolResult(data={"status": "error", "error": "gripper_fault"})
+
+    monkeypatch.setattr("robots.rl.toolkit.primitive_owner", lambda _: _StallPrimitives)
+    tk = RLToolkit(
+        environment="libero",
+        runtime_kwargs={
+            "env": _FakeEnv(),
+            "sam3_client": None,
+            "max_episode_steps": 10000,
+        },
+    )
+    res_move = tk.execute_tool(
+        "execute_actions",
+        {
+            "actions": [
+                {"action": "move_to", "xyz": [10.0, 0.0, 35.0]},
+                {"action": "set_gripper", "opening": 0.0},
+            ]
+        },
+    ).data
+    assert res_move["status"] == "stopped"
+    assert res_move["executed_count"] == 1
+    assert res_move["stop_reason"] == "stalled"
+
+    res_err = tk.execute_tool(
+        "execute_actions",
+        {
+            "actions": [
+                {"action": "set_gripper", "opening": 0.0},
+                {"action": "move_to", "xyz": [10.0, 0.0, 35.0]},
+            ]
+        },
+    ).data
+    assert res_err["status"] == "stopped"
+    assert res_err["executed_count"] == 1
+    assert res_err["stop_reason"] == "gripper_fault"

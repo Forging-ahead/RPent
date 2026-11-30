@@ -60,7 +60,6 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
         limits = (
             max_episode_steps,
             metadata.get("max_episode_steps"),
-            self._native_max_episode_steps,
         )
         self._init_perception(
             env=env,

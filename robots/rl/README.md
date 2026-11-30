@@ -115,7 +115,7 @@ MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
   --sam3-endpoint http://127.0.0.1:28510
 ```
 
-Open a session with an MT50 task name (e.g. `pick-place-v3`) and a native task index `0..49` in `seed`. The fixed-wrist Sawyer enforces a strict 4-DoF `move_to` schema (`xyz`-only, rejecting `orientation_rpy`) plus `set_gripper`, reports calibrated live `pose.orientation_rpy`, provides `corner2` and `gripperPOV` views, and clamps `max_episode_steps` to MetaWorld's native 500-step horizon.
+Open a session with an MT50 task name (e.g. `pick-place-v3`) and a native task index `0..49` in `seed`. The fixed-wrist Sawyer enforces a strict 4-DoF `move_to` schema (`xyz`-only, rejecting `orientation_rpy`) plus `set_gripper`, reports calibrated live `pose.orientation_rpy`, provides `corner2` and `gripperPOV` views, and honors the configured `max_episode_steps` (default `10000`).
 
 #### ManiSkill
 

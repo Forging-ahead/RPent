@@ -160,6 +160,26 @@ def test_native_worker_seed_camera_and_timeout(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(
     os.environ.get("RPENT_TEST_MANISKILL") != "1",
+    reason="requires a ManiSkill GPU runtime",
+)
+def test_maniskill_horizon_honors_10000_over_native_gym_spec():
+    from robots.rl.envs.maniskill import LocalManiSkillEnv
+
+    env = LocalManiSkillEnv("PickCubeSO100-v1", seed=0, max_episode_steps=10000)
+    try:
+        assert env.max_episode_steps == 10000
+        action = env.scene.action_space.sample() * 0.0
+        for step_idx in range(60):
+            _, _, terminated, truncated, _ = env.scene.step(action)
+            if bool(terminated):
+                break
+            assert not bool(truncated), f"truncated early at step {step_idx + 1}"
+    finally:
+        env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RPENT_TEST_MANISKILL") != "1",
     reason="requires a native GPU renderer",
 )
 @pytest.mark.parametrize(

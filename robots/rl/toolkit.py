@@ -167,6 +167,11 @@ def _compact_action_result(
     return item
 
 
+_GRIPPER_NON_BLOCKING_PARTIAL_REASONS = frozenset(
+    {"blocked", "opening_differs", "binary_gripper"}
+)
+
+
 class ActionBatch:
     """Execute 1..K physical actions strictly in order."""
 
@@ -179,7 +184,7 @@ class ActionBatch:
         actions: Annotated[list[Action], Field(min_length=1)],
         observe: str = "none",
     ) -> ToolResult:
-        """Execute 1..K move_to/set_gripper actions strictly in list order. The entire list is validated before any movement. Each item finishes and is measured before the next begins. Stop immediately on native success, truncation, error or partial; remaining items are not executed. Returns compact per-item outcomes, executed_count, zero-based stopped_at, stop_reason and final_state. Set observe to a camera name or "all" to capture RGB immediately after the batch without an extra view_env turn. Example: {"actions":[{"action":"move_to","xyz":[0.1,0,0.3]},{"action":"set_gripper","opening":0}],"observe":"wrist"}.
+        """Execute 1..K move_to/set_gripper actions strictly in list order. The entire list is validated before any movement. Each item finishes and is measured before the next begins. Stop immediately on native success, truncation, error, motion partial or gripper timeout; set_gripper contact partial (blocked/opening_differs/binary_gripper) is recorded and continues to the next item (e.g. lifting). Returns compact per-item outcomes, executed_count, zero-based stopped_at, stop_reason and final_state. Set observe to a camera name or "all" to capture RGB immediately after the batch without an extra view_env turn. Example: {"actions":[{"action":"move_to","xyz":[0.1,0,0.3]},{"action":"set_gripper","opening":0}],"observe":"wrist"}.
 
         Args:
             actions: Ordered list, at most the configured K; each item is move_to with xyz/orientation_rpy or set_gripper with opening. Omitted move targets keep the state measured at that item's start. The list contains only physical actions.
@@ -236,12 +241,19 @@ class ActionBatch:
             stopped_at = index
             if result.data.get("terminated") or result.data.get("truncated"):
                 reason = "terminated" if result.data.get("terminated") else "truncated"
-            elif result.data.get("status") in {"partial", "error"}:
+            elif result.data.get("status") == "error":
                 reason = (
-                    result.data.get("reason")
-                    or result.data.get("error")
-                    or result.data["status"]
+                    result.data.get("error")
+                    or result.data.get("reason")
+                    or "error"
                 )
+            elif result.data.get("status") == "partial":
+                partial_reason = result.data.get("reason")
+                if not (
+                    name == "set_gripper"
+                    and partial_reason in _GRIPPER_NON_BLOCKING_PARTIAL_REASONS
+                ):
+                    reason = partial_reason or result.data.get("error") or "partial"
             if reason is not None:
                 break
         if reason is not None:
@@ -302,7 +314,7 @@ class PositionActionBatch(ActionBatch):
         actions: Annotated[list[PositionAction], Field(min_length=1)],
         observe: str = "none",
     ) -> ToolResult:
-        """Execute 1..K move_to/set_gripper actions strictly in list order. The entire list is validated before any movement. Each item finishes and is measured before the next begins. Stop immediately on native success, truncation, error or partial; remaining items are not executed. Returns compact per-item outcomes, executed_count, zero-based stopped_at, stop_reason and final_state. Set observe to a camera name or "all" to capture RGB immediately after the batch, or use view_env without moving. Example: {"actions":[{"action":"move_to","xyz":[0.1,0,0.3]},{"action":"set_gripper","opening":0}],"observe":"gripperPOV"}.
+        """Execute 1..K move_to/set_gripper actions strictly in list order. The entire list is validated before any movement. Each item finishes and is measured before the next begins. Stop immediately on native success, truncation, error, motion partial or gripper timeout; set_gripper contact partial (blocked/opening_differs/binary_gripper) is recorded and continues to the next item (e.g. lifting). Returns compact per-item outcomes, executed_count, zero-based stopped_at, stop_reason and final_state. Set observe to a camera name or "all" to capture RGB immediately after the batch, or use view_env without moving. Example: {"actions":[{"action":"move_to","xyz":[0.1,0,0.3]},{"action":"set_gripper","opening":0}],"observe":"gripperPOV"}.
 
         Args:
             actions: Ordered list, at most the configured K; each item is move_to with xyz only (fixed wrist orientation) or set_gripper with opening from 0 to 1. The list contains only physical actions.
@@ -318,7 +330,7 @@ class DualArmBatch(ActionBatch):
         actions: Annotated[list[ArmAction], Field(min_length=1)],
         observe: str = "none",
     ) -> ToolResult:
-        """Execute 1..K actions strictly in order. Each move_to or set_gripper names one left or right arm. The other arm holds its last target. Read the compact per-item results and final_state; partial, error, native success or truncation stops the remaining list. Set observe to a camera name or "all" to capture RGB after the batch (default "none").
+        """Execute 1..K actions strictly in order. Each move_to or set_gripper names one left or right arm. The other arm holds its last target. Read the compact per-item results and final_state; motion partial, gripper timeout, error, native success or truncation stops the remaining list, while set_gripper contact partial (blocked/opening_differs/binary_gripper) continues to the next item. Set observe to a camera name or "all" to capture RGB after the batch (default "none").
 
         Args:
             actions: Ordered list, at most the configured K; each item specifies arm ("left" or "right").
@@ -334,7 +346,7 @@ class MobileBatch(ActionBatch):
         actions: Annotated[list[MobileAction], Field(min_length=1)],
         observe: str = "none",
     ) -> ToolResult:
-        """Execute 1..K ordered move_base, move_lift, move_to or set_gripper items. Each item controls one component. An arm target uses the selected coordinate convention at the start of its item. In general coordinates the mount follows the base and lift; supply the target for the frame after each preceding item. Partial, error, success or truncation stops the remaining list. Set observe to a camera name or "all" to capture RGB after the batch (default "none").
+        """Execute 1..K ordered move_base, move_lift, move_to or set_gripper items. Each item controls one component. An arm target uses the selected coordinate convention at the start of its item. In general coordinates the mount follows the base and lift; supply the target for the frame after each preceding item. Motion partial, gripper timeout, error, success or truncation stops the remaining list, while set_gripper contact partial (blocked/opening_differs/binary_gripper) continues to the next item. Set observe to a camera name or "all" to capture RGB after the batch (default "none").
 
         Args:
             actions: Ordered list, at most the configured K.
@@ -358,7 +370,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     limit = variables.get("max_actions_per_call", 3)
     action_lines = [
         f"Action interface: execute_actions takes one to {limit} physical items in order, including single-item lists, plus an optional observe parameter (\"none\", \"all\", or one declared camera name; default \"none\").",
-        "Read each measured result and final_state. A partial result, error or terminal stops the remaining items.",
+        "Read each measured result and final_state. Motion partial, gripper timeout, error or terminal stops the remaining items; set_gripper contact partial (blocked/opening_differs/binary_gripper) continues to the next item in the batch.",
         "The coordinates block is provided at episode start and whenever frame_version changes.",
     ]
     if variables.get("include_jaw_mm", False):

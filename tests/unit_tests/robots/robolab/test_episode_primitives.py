@@ -188,11 +188,14 @@ def test_settled_close_with_residual_opening_stops_batch():
         },
     ).data
 
-    assert result["executed_count"] == 1
-    assert result["stop_reason"] == "blocked"
+    assert result["executed_count"] == 2
+    assert result["status"] == "completed"
+    assert result["stop_reason"] is None
     closed = result["results"][0]
     assert closed["status"] == "partial"
+    assert closed["reason"] == "blocked"
     assert closed["opening_error"] == -0.4
+    assert result["results"][1]["action"] == "move_to"
     assert result["final_state"]["opening"] == 0.4
     assert "grasp_status" not in closed
     assert env.step > 0
@@ -259,7 +262,7 @@ def test_pool_exposes_two_views_and_consistent_terminal_flags(
     assert len(opened["images"]) == 2
     assert opened["image_cameras"] == ["over_shoulder_left_camera", "wrist_cam"]
     initial = json.loads(opened["initial_observation"])["state"]
-    assert initial["max_episode_steps"] == min(configured_limit, 40)
+    assert initial["max_episode_steps"] == configured_limit
     assert initial["native_max_episode_steps"] == 40
     schemas = {tool["function"]["name"] for tool in opened["tools"]}
     assert schemas == {"view_env", "segment", "back_project", "execute_actions"}

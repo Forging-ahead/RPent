@@ -86,16 +86,26 @@ class RoboDojoAgentEnv:
             os.environ["ROBODOJO_ASSETS_ROOT"] = str(assets)
             create_curobo_configs(str(assets))
         self._closed = False
+        max_steps = int(
+            cfg.get("max_episode_steps")
+            or cfg.task_config.get("max_episode_steps")
+            or meta.get("max_episode_steps")
+            or 10000
+        )
+        self._max_episode_steps = max_steps
+        os.environ["ROBODOJO_STEP_LIM"] = str(max_steps)
         self.venv = VectorEnv(
             task_config=OmegaConf.to_container(cfg.task_config, resolve=True),
             n_envs=1,
             env_seeds=[meta["layout"]],
         )
         try:
+            self.env.step_lim = self._max_episode_steps
             seed_manager = self.env.seed_manager
             seed_manager.config["seed"] = meta.get("seed", 0)
             seed_manager.init_eval()
             self.venv.reset(env_seeds=[meta["layout"]])
+            self.env.step_lim = self._max_episode_steps
         except BaseException:
             self.close()
             raise
@@ -117,6 +127,7 @@ class RoboDojoAgentEnv:
     def reset(self, env_idx=None, env_seeds=None):
         """Reset through RLinf and reinitialize agent episode diagnostics."""
         result = self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
+        self.env.step_lim = self._max_episode_steps
         self.bottle_mon = _SafetyMonitor(self.meta.get("task", ""))
         return result
 

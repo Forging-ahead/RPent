@@ -106,12 +106,9 @@ class LocalManiSkillEnv:
         self.env_id = "PickCube-v1" if task_name == "pick_cube" else task_name
         if self.env_id not in TASK_DESCRIPTIONS:
             raise ValueError(f"Unsupported ManiSkill task: {self.env_id}")
-        horizon = gym.spec(self.env_id).max_episode_steps
         if max_episode_steps < 1:
             raise ValueError("max_episode_steps must be positive")
-        self.max_episode_steps = (
-            max_episode_steps if horizon is None else min(horizon, max_episode_steps)
-        )
+        self.max_episode_steps = int(max_episode_steps)
         modes = REGISTERED_ENVS[self.env_id].cls.SUPPORTED_OBS_MODES
         obs_mode = (
             "rgbd" if "any_textures" in modes or "rgbd" in modes else "rgb+segmentation"

@@ -425,6 +425,14 @@ class RoboLabEpisodeRuntime:
             cfg = parse_env_cfg(
                 task, device="cuda:0", seed=seed, num_envs=1, use_fabric=True
             )
+            step_dt = float(getattr(cfg.sim, "dt", 0.0)) * int(
+                getattr(cfg, "decimation", 0)
+            )
+            if step_dt > 0:
+                cfg.episode_length_s = max(
+                    float(cfg.episode_length_s),
+                    float(max_episode_steps) * step_dt,
+                )
             if not native_recording:
                 cfg.recorders = None
             for name in CAMERAS:

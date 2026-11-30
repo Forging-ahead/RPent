@@ -138,7 +138,9 @@ def test_move_to_stall_early_stop(scene):
     ("success", "native_term"), [(True, False), (False, False), (False, True)]
 )
 def test_last_native_step(scene, monkeypatch, success, native_term):
-    # Use the actual integrator and horizon; control only the verdict of step 500.
+    # Use the actual integrator; pin this test instance's horizon to 500 to test boundary precedence.
+    scene.max_episode_steps = 500
+    scene.env.max_path_length = 500
     original = scene.env.step
 
     def step(action):
@@ -154,35 +156,51 @@ def test_last_native_step(scene, monkeypatch, success, native_term):
     assert not scene.advance(np.zeros(3))
 
 
-def test_batch_stops_mid_second_item_at_500(local_env):
+def test_batch_stops_mid_second_item_at_500():
+    local_env = LocalMetaWorldEnv("pick-place-v3", 49, max_episode_steps=500)
+    try:
+        scene = local_env.scene
+        tk = RLToolkit(
+            runtime_kwargs={"env": local_env, "sam3_client": None},
+            environment="metaworld",
+            record_artifacts=False,
+        )
+        scene.env.curr_path_length = 499
+        target = (np.asarray(tk._robot_state()["pose"]["xyz"]) + [0, 0, 0.10]) * 100
+        res = tk.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {"action": "set_gripper", "opening": 1},
+                    {"action": "move_to", "xyz": target.tolist()},
+                    {"action": "set_gripper", "opening": 0},
+                ]
+            },
+        )
+        assert res.data["executed_count"] == 2 and res.data["stopped_at"] == 1
+        assert res.data["stop_reason"] == "truncated"
+        assert "opening_error" in res.data["results"][0]
+        assert "finger_gap_cm" in res.data["final_state"]
+        res_text = json.dumps(res.data, ensure_ascii=False)
+        assert "000000" not in res_text and "999999" not in res_text
+        for forbidden in ("model_env_steps", "native_total_steps", "init_settle_steps"):
+            assert forbidden not in res.data["results"][0]
+            assert forbidden not in res.data["final_state"]
+        assert scene.env.curr_path_length == 500 and scene.grip_command == -1.0
+    finally:
+        local_env.close()
+
+
+def test_horizon_exceeds_native_500(local_env):
     scene = local_env.scene
-    tk = RLToolkit(
-        runtime_kwargs={"env": local_env, "sam3_client": None},
-        environment="metaworld",
-        record_artifacts=False,
-    )
+    assert scene.max_episode_steps == 10000
+    assert scene.env.max_path_length == 10000
     scene.env.curr_path_length = 499
-    target = (np.asarray(tk._robot_state()["pose"]["xyz"]) + [0, 0, 0.10]) * 100
-    res = tk.execute_tool(
-        "execute_actions",
-        {
-            "actions": [
-                {"action": "set_gripper", "opening": 1},
-                {"action": "move_to", "xyz": target.tolist()},
-                {"action": "set_gripper", "opening": 0},
-            ]
-        },
-    )
-    assert res.data["executed_count"] == 2 and res.data["stopped_at"] == 1
-    assert res.data["stop_reason"] == "truncated"
-    assert "opening_error" in res.data["results"][0]
-    assert "finger_gap_cm" in res.data["final_state"]
-    res_text = json.dumps(res.data, ensure_ascii=False)
-    assert "000000" not in res_text and "999999" not in res_text
-    for forbidden in ("model_env_steps", "native_total_steps", "init_settle_steps"):
-        assert forbidden not in res.data["results"][0]
-        assert forbidden not in res.data["final_state"]
-    assert scene.env.curr_path_length == 500 and scene.grip_command == -1.0
+    for _ in range(3):
+        assert scene.advance(np.zeros(3))
+    state = scene.state()
+    assert state["env_steps"] == 502
+    assert state["truncated"] is False
 
 
 def test_custom_horizon_and_cancellation(local_env):
@@ -288,7 +306,13 @@ def test_worker_episode(monkeypatch, size, success):
             return host.execute({"name": name, "arguments": arguments})
 
     try:
-        opened = host.open({"task": {"task_name": "pick-place-v3"}, "image_size": size})
+        opened = host.open(
+            {
+                "task": {"task_name": "pick-place-v3"},
+                "image_size": size,
+                "max_episode_steps": 500,
+            }
+        )
         assert opened["init_state_id"] == 49
         client = TestClient(create_app(Manager()))
         response = client.post(

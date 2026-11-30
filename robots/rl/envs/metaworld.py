@@ -133,11 +133,15 @@ def initial_scene(task_name: str, index: int, benchmark=None):
 class Scene:
     """Own the native Sawyer physics and allocate its RGB-D renderer on first view."""
 
-    def __init__(self, task_name, index, max_episode_steps=NATIVE_HORIZON):
+    def __init__(self, task_name, index, max_episode_steps=10000):
         import mujoco
 
-        self.max_episode_steps = min(int(max_episode_steps), NATIVE_HORIZON)
+        limit = int(max_episode_steps)
+        if limit < 1:
+            raise ValueError("max_episode_steps must be positive")
+        self.max_episode_steps = limit
         self.env, self.identity = initial_scene(task_name, index)
+        self.env.max_path_length = self.max_episode_steps
         self.model, self.data = self.env.model, self.env.data
         self.model.cam("corner2").pos[:] = [0.75, 0.075, 0.7]
         self.model.vis.map.znear = 0.01
@@ -369,7 +373,7 @@ class LocalMetaWorldEnv:
     """One local Sawyer scene with the worker's task metadata."""
 
     def __init__(
-        self, task_name, index, max_episode_steps=NATIVE_HORIZON, task_language=None
+        self, task_name, index, max_episode_steps=10000, task_language=None
     ):
         self.task_language = task_language or TASK_DESCRIPTIONS[task_name]
         self.scene = Scene(task_name, index, max_episode_steps)
@@ -403,10 +407,14 @@ class MetaWorldRLPrimitives(RecordedPerception):
 
     cameras = CAMERAS
 
-    def __init__(self, *, max_episode_steps=NATIVE_HORIZON, **kwargs):
-        self._init_perception(
-            max_episode_steps=min(int(max_episode_steps), NATIVE_HORIZON), **kwargs
+    def __init__(self, *, max_episode_steps: int | None = None, **kwargs):
+        env = kwargs.get("env")
+        resolved = (
+            int(max_episode_steps)
+            if max_episode_steps is not None
+            else int(getattr(getattr(env, "scene", None), "max_episode_steps", 10000))
         )
+        self._init_perception(max_episode_steps=resolved, **kwargs)
         control = self.env.calibration()
         self.coordinates = Coordinates.from_control(control)
         self.tool_rotation = grasp_axes(

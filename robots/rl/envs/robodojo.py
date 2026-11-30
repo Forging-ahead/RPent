@@ -125,6 +125,16 @@ class RoboDojoRLPrimitives(RecordedPerception):
             or self.env_steps >= self._max_episode_steps
         )
 
+    def terminal_flags(self, state: dict[str, Any]) -> dict[str, bool]:
+        """Propagate native RoboDojo step-limit truncation alongside RPent's budget."""
+        del state
+        terminated = self.native_success()
+        truncated = not terminated and (
+            bool(self.env.episode_ended)
+            or self.env_steps >= self._max_episode_steps
+        )
+        return {"terminated": terminated, "truncated": truncated}
+
     def jaw_mm(self) -> dict[str, float]:
         cached = getattr(self, "_last_jaw_mm", None)
         if cached is not None:
@@ -260,14 +270,18 @@ class RoboDojoRLPrimitives(RecordedPerception):
         measured = float(
             self._native_call(self.env.get_motion_state)[f"{arm}_gripper"]
         )
+        status = (
+            "error"
+            if result.data.get("error")
+            else "reached"
+            if abs(measured - opening) <= 0.05
+            else "partial"
+        )
         result.data.update(
             arm=arm,
             opening=round(measured, 3),
             opening_error=round(float(opening - measured), 3),
-            status="error"
-            if result.data.get("error")
-            else "reached"
-            if abs(measured - opening) <= 0.05
-            else "partial",
+            status=status,
+            **({"reason": "opening_differs"} if status == "partial" else {}),
         )
         return result

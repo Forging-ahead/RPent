@@ -357,6 +357,9 @@ class RoboTwinAgentEnv(RoboTwinEnv):
             observation, info = None, {}
         sub_env = self._sub_env(0)
         with sub_env.lock:
+            cfg_limit = getattr(self.cfg, "max_episode_steps", None)
+            if cfg_limit is not None:
+                sub_env.task.step_lim = int(cfg_limit)
             self._initialize_native_evaluator_state(sub_env.task)
             info["robot_state"] = self._robot_state(sub_env)
             info["episode_status"] = self._episode_status(sub_env)
