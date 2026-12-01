@@ -549,7 +549,8 @@ class RLToolkit(Toolkit):
         """Ask the visual grasp policy to approach, grasp and lift a visible object. Inspect the returned camera views to decide whether to continue the grasp or use execute_actions to transport and place the object.
 
         Args:
-            instruction: Short pickup instruction naming one visible object.
+            instruction: Write one English command in the exact form "Pick up the <object description>".
+                Describe one visible target, as in "Pick up the green cube".
             chunks: Number of eight-control-step action chunks to run, from 1 to 8 (default 4).
         """
         return ToolResult(data=self._primitives.pick_up(instruction, chunks))

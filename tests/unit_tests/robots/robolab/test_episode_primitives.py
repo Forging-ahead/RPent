@@ -163,7 +163,9 @@ def test_pickup_keeps_chunk_anchor_and_stops_on_native_success(
         "task": {"task_name": "BananaInBowlTask", "seed": 0},
         "output_dir": str(tmp_path), "use_vla": True,
     })
-    assert "pick_up" in {tool["function"]["name"] for tool in opened["tools"]}
+    functions = {tool["function"]["name"]: tool["function"] for tool in opened["tools"]}
+    instruction_schema = functions["pick_up"]["parameters"]["properties"]["instruction"]
+    assert "Pick up the <object description>" in instruction_schema["description"]
     primitive = host._toolkit._primitives
     tcp = primitive._tcp_world().copy()
     result = host.execute({"name": "pick_up", "arguments": {"instruction": "Pick up the banana."}})
