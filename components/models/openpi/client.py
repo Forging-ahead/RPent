@@ -213,10 +213,17 @@ def _encode_obs_yam(env_obs: dict) -> dict:
 
 
 def _encode_obs_behavior(obs: dict) -> dict:
-    """Forward one RLinf observation with its camera, state and instruction axes."""
+    """Forward RLinf's batched camera, state and instruction rows in order."""
     states = np.asarray(obs["states"])
-    if states.shape != (1, 61) or not np.isfinite(states).all():
-        raise ValueError("Expected one BEHAVIOR observation with 61 state values.")
+    if (
+        states.ndim != 2
+        or states.shape[1] != 61
+        or not states.size
+        or not np.isfinite(states).all()
+    ):
+        raise ValueError(
+            "Expected a nonempty BEHAVIOR batch with 61 state values per row."
+        )
     encoded = {
         key: obs[key]
         for key in ("main_images", "wrist_images", "states", "task_descriptions")
@@ -277,10 +284,20 @@ class Pi05VLAClient(BaseVLAClient):
 
     def predict(self, env_obs: dict, options: dict | None = None) -> np.ndarray:
         """Encode obs, request ``vla.predict``, strip batch dim, return ``[chunk, action_dim]``."""
+        if self._embodiment == "behavior" and np.shape(env_obs["states"])[:1] != (1,):
+            raise ValueError(
+                "Use predict_batch for observations from multiple BEHAVIOR environments."
+            )
+        return self.predict_batch(env_obs, options)[0]
+
+    def predict_batch(self, env_obs: dict, options: dict | None = None) -> np.ndarray:
+        """Send one encoded observation batch and retain the model's environment axis."""
         openpi_obs = self.encode_obs(env_obs)
         actions = np.asarray(super().predict(openpi_obs, options))
         if self._embodiment == "behavior" and (
-            actions.ndim != 3 or actions.shape[0] != 1 or actions.shape[2] != 23
+            actions.ndim != 3
+            or actions.shape[0] != len(openpi_obs["states"])
+            or actions.shape[2] != 23
         ):
             raise ValueError(f"Unexpected PT50 action batch shape {actions.shape}.")
-        return actions[0]
+        return actions

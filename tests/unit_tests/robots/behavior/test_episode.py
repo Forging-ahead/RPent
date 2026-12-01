@@ -326,3 +326,28 @@ def test_shared_rpc_routes_each_round_to_its_own_slot(tmp_path):
     envs[0].chunk_step.assert_not_called()
     assert envs[1].chunk_step.call_count == 2
     assert [native.reset.call_count for native in envs] == [2, 2]
+
+
+def test_batch_stage_keeps_rows_and_terminal_flags_separate(tmp_path):
+    stages = [Mock(), Mock()]
+    facade = BehaviorEnvFacade(stages, env_config=tmp_path, stage_width=2)
+    stages[1].reset.return_value = {}, {}
+    facade.reset_batch(stage=1, instance_ids=[308, 310])
+    stages[1].reset.assert_called_once_with(instance_ids=[308, 310])
+
+    done = np.array([[True], [False]])
+    stages[1].chunk_step.return_value = [{}], done * 1.0, done, ~done, [{}]
+    actions = np.arange(46).reshape(2, 1, 23)
+    for _ in range(2):
+        _, _, terms, _, _ = facade.chunk_step_batch(stage=1, actions=actions)
+        np.testing.assert_array_equal(terms, done)
+    np.testing.assert_array_equal(stages[1].chunk_step.call_args.args[0], actions)
+    stages[0].chunk_step.assert_not_called()
+
+    stages[1].get_scene_state.return_value = (
+        {"task_descriptions": ["radio", "radio"]},
+        {},
+    )
+    obs, _ = facade.get_scene_state(slot=3)
+    stages[1].get_scene_state.assert_called_once_with(1)
+    assert obs["task_descriptions"] == ["radio"]

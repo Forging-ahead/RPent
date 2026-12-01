@@ -306,6 +306,12 @@ class Pi05VLAFacade(BaseVLAFacade):
         mode = (options or {}).get("mode", "eval")
         with self._torch.no_grad():
             actions, _ = self._model.predict_action_batch(obs, mode=mode)
+        if self._embodiment == "behavior" and len(obs["states"]) > 1:
+            logger.info(
+                "BEHAVIOR PT50 prediction states=%s actions=%s",
+                tuple(np.shape(obs["states"])),
+                tuple(actions.shape),
+            )
         return (
             actions.detach().cpu().numpy()
             if (
