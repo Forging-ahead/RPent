@@ -296,3 +296,24 @@ Dashboard
 3. 如果可用工具需要调整（比如将 ``pi0_pick`` 改成 ``mymodel_pick``），相应更新 ``robots/libero/toolkit.py``。
 
 完整流程见 :doc:`../development/add_primitive`。
+
+SimPool 中的 I-ep1 抓取
+-----------------------
+
+五个标准 LIBERO 任务划分均可在单臂 Panda 上调用 D13 I-ep1 抓取权重。ManiSkill 接入层检查实际机器人是否为单臂 ``panda`` 或 ``panda_wristcam``，并核对七个臂关节的顺序、两个夹指关节和原生笛卡尔位姿控制器。在模拟器工作进程的环境变量 ``RPENT_PI05_URL`` 中设置推理服务的基础 URL。LIBERO 使用项目的 LIBERO extra 和 RPent 的 LIBERO 分支，ManiSkill 使用 ``requirements/rl-maniskill.txt`` 安装依赖。
+
+两个模拟器分别启动 SimPool，启动时选用 ``--env libero`` 或 ``--env maniskill``。各自的 JSONL 文件每行包含一个任务和一个种子。例如，两个任务文件可以分别使用下面两行。
+
+.. code-block:: json
+
+   {"environment":"libero","suite":"libero_object","task":0,"seed":1,"fixed_pickup_chunks":12}
+
+.. code-block:: json
+
+   {"environment":"maniskill","task_name":"PickCube-v1","seed":1,"fixed_pickup_chunks":12}
+
+LIBERO-Object 的任务编号为 0 到 9。运行 ``python -m robots.rl.rollout`` 时用 ``--tasks-jsonl`` 指定对应文件，用 ``--use-vla`` 或 ``--no-use-vla`` 控制工具开关。两组使用相同种子和回合步数上限。规划器生成 ``Pick up the <object description>``。一次调用默认固定 12 个动作块，每块 8 个原生控制步。每块重新读取两张 RGB、实测状态与抓取位姿。环境成功或回合步数用尽时提前结束。
+
+策略外视相对机械臂基座安装，腕视相对抓取坐标系安装，均使用 D13 灰桌工位 rig 0 标定。状态依次为七个关节角（弧度）及两侧夹指内表面的净间距（米）。每行动作为抓取局部系平移（米）、旋转矩阵的前两列及夹爪闭合度。LIBERO 使用原生 OSC 控制器和按方向驱动的夹爪，ManiSkill 使用原生笛卡尔位姿控制器和夹爪位置目标。两个环境各自保留原任务成功判定与规划器相机。
+
+D13 相邻示范标签间隔为 66 ms。这两项测评的开关两组均沿用 benchmark 原生 20 Hz 控制周期，每 50 ms 执行一行。

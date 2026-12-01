@@ -357,3 +357,24 @@ client without touching the robot by:
    surface (e.g. ``pi0_pick`` → ``mymodel_pick``) needs to change.
 
 See :doc:`../development/add_primitive` for the full walkthrough.
+
+I-ep1 pickup in SimPool
+-----------------------
+
+The D13 I-ep1 pickup checkpoint runs on the single Panda arm in all five standard LIBERO splits. In ManiSkill, the adapter checks for a single ``panda`` or ``panda_wristcam``, seven ordered arm joints, the two Panda finger joints and the native Cartesian pose controller. Give the simulator worker the base URL of the I-ep1 inference service through ``RPENT_PI05_URL``. For LIBERO use the repository's LIBERO extra with the RPent LIBERO fork. For ManiSkill use ``requirements/rl-maniskill.txt``.
+
+Start a separate SimPool for each simulator, selecting ``--env libero`` or ``--env maniskill``. Use one JSONL row per task and seed. For example, place each of the following lines in its respective simulator's task file.
+
+.. code-block:: json
+
+   {"environment":"libero","suite":"libero_object","task":0,"seed":1,"fixed_pickup_chunks":12}
+
+.. code-block:: json
+
+   {"environment":"maniskill","task_name":"PickCube-v1","seed":1,"fixed_pickup_chunks":12}
+
+LIBERO-Object task IDs are 0 through 9. Pass the appropriate file with ``--tasks-jsonl`` to ``python -m robots.rl.rollout`` and select ``--use-vla`` or ``--no-use-vla``. Use the same seed and episode-step budget in both groups. The planner supplies ``Pick up the <object description>``. A tool call defaults to 12 chunks of eight native control steps each. Each chunk starts at a new RGB pair, measured state and grasp pose. Native success or the episode limit ends the call early.
+
+The policy cameras reproduce the external and wrist mounts from D13's held-gray-desk rig 0, referenced to the base and grasp frame. The measured state consists of seven joint angles in radians and the inner jaw clearance in metres. Each action row contains a local translation in metres, the first two rotation columns and gripper closedness. LIBERO drives a native OSC controller and directional gripper. ManiSkill uses a native Cartesian controller and a gripper position target. Both retain their own task success predicates and ordinary planner cameras.
+
+D13 demonstrations use 66 ms between adjacent labels. Both benchmarks retain their native 20 Hz control period of 50 ms per row in the matched on/off evaluation.

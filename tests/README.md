@@ -287,3 +287,7 @@ Offline regression tests remain in `unit_tests/robots/dual_franka/`.
 See the deployment prerequisites in the
 [English](../docs/source-en/rst_source/real_world_robots/dual_franka.rst) or
 [Chinese](../docs/source-zh/rst_source/real_world_robots/dual_franka.rst) guide.
+
+### I-ep1 on single-arm Panda benchmarks
+
+With the target simulator, GPU renderer, benchmark assets and a running I-ep1 service available, set `RPENT_PI05_URL` in the worker environment. Select `RPENT_PICKUP_E2E_ENV=libero` or `RPENT_PICKUP_E2E_ENV=maniskill` and run `python -m pytest -q tests/e2e_tests/rl/test_panda_pickup.py`. The test opens the same seed with the tool off and on, calls the real service, and checks that a short native episode ends within the second chunk.

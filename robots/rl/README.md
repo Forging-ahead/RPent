@@ -132,7 +132,11 @@ python -m robots.rl.server serve --env maniskill --workers 1 --gpus 0 \
   --port 28567 --sam3-endpoint http://127.0.0.1:28510
 ```
 
-The [ManiSkill adapter](envs/maniskill.py) supports 22 RGB-D tasks. Nineteen use single-arm or dual-arm robots with grippers. DrawSVG, DrawTriangle, and PushT use a Panda arm with a fixed stick controlled through `move_to`.
+The [ManiSkill adapter](envs/maniskill.py) configures 24 RGB-D tasks. Twenty-one use single-arm or dual-arm robots with grippers. DrawSVG, DrawTriangle, and PushT use a Panda arm with a fixed stick controlled through `move_to`. AssemblingKits and TurnFaucet require their native task assets.
+
+#### I-ep1 pickup
+
+For standard LIBERO or a ManiSkill SimPool with one native Panda arm and a parallel gripper, set `RPENT_PI05_URL` on the worker and pass `--use-vla` to the rollout. The default call budget is 12 freshly observed eight-step chunks. See the [task rows and camera/controller contract](../../docs/source-en/rst_source/simulators/libero.rst#i-ep1-pickup-in-simpool) for matched on/off runs.
 
 #### RoboLab DROID
 

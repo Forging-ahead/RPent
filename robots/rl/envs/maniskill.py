@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated
 
 import numpy as np
 from pydantic import Field
@@ -27,7 +27,6 @@ from robots.rl.envs.servo import (
     ControlConfig,
     Measurement,
     _clip_norm,
-    _stalled,
 )
 from robots.rl.geometry import (
     Coordinates,
@@ -36,12 +35,24 @@ from robots.rl.geometry import (
     world_from_depth,
 )
 from robots.rl.perception import RecordedPerception
+from robots.rl.pickup import (
+    EXTERNAL_IN_BASE,
+    EXTERNAL_K,
+    RGB_HEIGHT,
+    RGB_WIDTH,
+    WRIST_K,
+    PandaPickup,
+    PickupFrame,
+    pickup_axes,
+    wrist_in_grasp,
+)
 from robots.rl.toolkit import ActionBatch, DualArmBatch, MoveAction
 from robots.rl.units import CAMERAS
 from rpent.tools import ToolResult, tool
 
 # Planner instructions for the scored ManiSkill tasks.
 TASK_DESCRIPTIONS = {
+    "AssemblingKits-v1": "Insert the misplaced shape into its matching empty slot in the kit.",
     "DrawSVG-v1": "Trace the given SVG outline on the canvas with a red line.",
     "DrawTriangle-v1": "Trace the triangular outline on the canvas with a red line.",
     "FMBAssembly1Easy-v1": "Fit the green bridge piece onto the red assembly board.",
@@ -62,6 +73,7 @@ TASK_DESCRIPTIONS = {
     "SO100GraspCube-v1": "Hold the cube off the table with the arm in its rest pose.",
     "StackCube-v1": "Stack the red cube on the green cube and leave it balanced there.",
     "StackPyramid-v1": "Build a pyramid with the red and green cubes side by side and the blue cube on top.",
+    "TurnFaucet-v1": "Turn the faucet handle until it reaches the target angle.",
     "TwoRobotPickCube-v1": "Use the two arms to bring the red cube to the target position.",
     "TwoRobotStackCube-v1": "Stack the blue cube on the green cube in the target region and release both cubes.",
 }
@@ -216,6 +228,12 @@ class ManiSkillArm(CartesianServoMixin):
         }
         self.joints = {j.name: j for j in self.robot.active_joints}
         self.arm_names = [n for n in arm_names if n not in gripper_names]
+        self.supports_pickup = (
+            agent.uid in ("panda", "panda_wristcam")
+            and self.arm_names == [f"panda_joint{i}" for i in range(1, 8)]
+            and set(gripper_names) == {"panda_finger_joint1", "panda_finger_joint2"}
+            and mode == "pd_ee_pose"
+        )
         self.mount = self.robot.root
         self.ee = getattr(self.arm, "ee_link", None)
         self.arm_slots = self.slices["arm"]
@@ -295,8 +313,13 @@ class ManiSkillArm(CartesianServoMixin):
         jaw = jaw / np.linalg.norm(jaw)
         approach = approach - jaw * (jaw @ approach)
         self.tool_rotation = grasp_axes(jaw, approach)
+        if self.supports_pickup:
+            self.pickup_axes = pickup_axes(jaw, approach)
 
     def jaw_mm(self):
+        return round(self.jaw_gap_m() * 1000, 1)
+
+    def jaw_gap_m(self):
         """Measure inner clearance between the opposing fingertip collision pads."""
         from mani_skill.utils.geometry.trimesh_utils import get_component_mesh
 
@@ -331,11 +354,11 @@ class ManiSkillArm(CartesianServoMixin):
             fit = lsq_linear(
                 np.column_stack((b - a, c - d)), c - a, bounds=(0, 1), method="bvls"
             )
-            return round(float(np.linalg.norm(fit.fun)) * 1000, 1)
+            return float(np.linalg.norm(fit.fun))
         axis = self._tcp()[:3, :3] @ self.tool_rotation[:, 0]
         first, second = (v @ axis for v in points)
         gap = max(first.min() - second.max(), second.min() - first.max(), 0.0)
-        return round(float(gap) * 1000, 1)
+        return float(gap)
 
     def _opening(self):
         if not self.has_gripper:
@@ -474,13 +497,15 @@ class ManiSkillArm(CartesianServoMixin):
         if not self.has_gripper:
             raise UnsupportedRobotPolicy(f"{self.agent.uid} has no gripper")
 
-        def _apply(action: np.ndarray, target_opening: float, _error: float, _within: bool) -> None:
+        def _apply(
+            action: np.ndarray, target_opening: float, _error: float, _within: bool
+        ) -> None:
             self._command_gripper(action, target_opening)
 
         return self._run_set_gripper(opening, apply_gripper=_apply)
 
 
-class ManiSkillRLPrimitives(RecordedPerception):
+class ManiSkillRLPrimitives(PandaPickup, RecordedPerception):
     """Drive the native arm through its pose controller."""
 
     defer_unrecorded_capture = True
@@ -546,6 +571,8 @@ class ManiSkillRLPrimitives(RecordedPerception):
         else:
             self.arms = {"arm": ManiSkillArm(self, native.agent)}
         self.dual_arm = len(self.arms) == 2
+        self.supports_pickup = not self.dual_arm and self.arms["arm"].supports_pickup
+        self._pickup_cameras = None
         self.tool_capabilities = {
             "rgb_cameras": list(self.cameras),
             "depth_cameras": list(self.depth_cameras),
@@ -580,6 +607,67 @@ class ManiSkillRLPrimitives(RecordedPerception):
     @property
     def ended(self) -> bool:
         return self.terminated or self.truncated
+
+    def _make_pickup_cameras(self, arm, grasp):
+        import sapien
+        from mani_skill.sensors.camera import Camera, CameraConfig
+
+        # SAPIEN camera local axes are forward, left, up. D13 stores OpenGL
+        # right, up, backward. The pose supplied to Camera is local to its mount.
+        gl_from_sapien = np.eye(4)
+        gl_from_sapien[:3, :3] = [[0, -1, 0], [0, 0, 1], [-1, 0, 0]]
+        wrist_mount = arm.ee
+        mounts = [
+            ("pickup_external", arm.mount, EXTERNAL_IN_BASE, EXTERNAL_K),
+            (
+                "pickup_wrist",
+                wrist_mount,
+                np.linalg.solve(transform(wrist_mount.pose), grasp @ wrist_in_grasp()),
+                WRIST_K,
+            ),
+        ]
+        return [
+            Camera(
+                CameraConfig(
+                    uid=name,
+                    pose=sapien.Pose(pose @ gl_from_sapien),
+                    width=RGB_WIDTH,
+                    height=RGB_HEIGHT,
+                    intrinsic=k,
+                    mount=mount,
+                ),
+                self.env.scene.unwrapped.scene,
+            )
+            for name, mount, pose, k in mounts
+        ]
+
+    def _pickup_frame(self):
+        arm = self.arms["arm"]
+        grasp = arm._tcp().copy()
+        grasp[:3, :3] = grasp[:3, :3] @ arm.pickup_axes
+        if self._pickup_cameras is None:
+            self._pickup_cameras = self._make_pickup_cameras(arm, grasp)
+        self.env.scene.unwrapped.scene.update_render()
+        images = []
+        for camera in self._pickup_cameras:
+            camera.capture()
+            obs = camera.get_obs(depth=False, position=False, segmentation=False)
+            images.append(_unbatch(obs["rgb"]))
+        qpos = np.asarray(arm.robot.get_qpos())[0]
+        indices = [
+            int(np.asarray(arm.joints[name].active_index).item())
+            for name in arm.arm_names
+        ]
+        state = np.r_[qpos[indices], arm.jaw_gap_m()].astype(np.float32)
+        return PickupFrame(*images, state, grasp)
+
+    def _pickup_step(self, xyz, rotation, opening):
+        arm = self.arms["arm"]
+        arm.opening_target = opening
+        command, _, _ = arm._pose_action(
+            arm._measure_native(), xyz, rotation @ arm.pickup_axes.T
+        )
+        arm._step(command)
 
     def native_success(self) -> bool:
         success = self._info.get("success")

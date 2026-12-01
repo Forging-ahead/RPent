@@ -25,6 +25,8 @@ from robots.rl.pool.worker import _WorkerSessionHost
     ("env", "task", "prompt"),
     [
         ("libero", {"suite": "libero_object", "task": 0}, "Pick up the alphabet soup"),
+        ("maniskill", {"task_name": "PickCube-v1"}, "Pick up the red cube"),
+        ("maniskill", {"task_name": "StackCube-v1"}, "Pick up the red cube"),
     ],
 )
 def test_real_pickup(env, task, prompt, tmp_path):

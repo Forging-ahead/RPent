@@ -1,5 +1,7 @@
 -e .
 mani_skill==3.0.0b22
+# Its absolute Panda Cartesian controller declares unbounded Box limits with None.
+gymnasium==0.29.1
 svgpathtools==1.8.0
 opencv-python
 torch
