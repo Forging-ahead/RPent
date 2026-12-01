@@ -22,6 +22,17 @@ from scipy.spatial.transform import Rotation
 from rpent.utils.transforms import quaternion_wxyz
 
 
+def fr3_pickup_rotation(joints: np.ndarray) -> np.ndarray:
+    """Return the SFT grasp-frame orientation in fr3_link0 for the seven input angles."""
+    # Fixed link twists and moving Z axes from the I-ep1 action encoder's fr3_fk.
+    twists = np.array([0, -1, 1, 1, -1, 1, 1]) * (np.pi / 2)
+    links = Rotation.from_euler("XZ", np.column_stack((twists, joints))).as_matrix()
+    result = np.eye(3)
+    for link in links:
+        result = result @ link
+    return result
+
+
 def root_control_action(
     world_xyz: np.ndarray,
     world_rotation: np.ndarray,

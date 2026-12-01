@@ -362,6 +362,9 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     prompts = Path(__file__).parent / "prompts"
     names = ("general.md", f"{environment}_general.md", "episode.md")
     sections = [(prompts / name).read_text().strip() for name in names]
+    sections[-1] = sections[-1].replace(
+        "{first_turn_tools}", str(variables.get("first_turn_tools", "the available tools"))
+    )
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(
             "Reason briefly about the next decision using observations, not hypothetical completed actions. "
@@ -394,6 +397,7 @@ def render_prompts(
     reasoning: bool = True,
     max_actions_per_call: int = 3,
     include_jaw_mm: bool = False,
+    available_tools: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Return ``(system_prompt, user_message)`` for an RL episode."""
     variables = {
@@ -402,6 +406,9 @@ def render_prompts(
         "max_actions_per_call": max_actions_per_call,
         "include_jaw_mm": include_jaw_mm,
     }
+    first_turn = [name for name in available_tools if name != "view_env"]
+    if first_turn:
+        variables["first_turn_tools"] = f"the available tools ({', '.join(first_turn)})"
     return system_prompt(variables), user_prompt(variables)
 
 
@@ -482,7 +489,13 @@ class RLToolkit(Toolkit):
         reasoning: bool = True,
         include_jaw_mm: bool = False,
         use_vla: bool = False,
+        fixed_pickup_chunks: int | None = None,
     ) -> None:
+        if fixed_pickup_chunks is not None and (
+            type(fixed_pickup_chunks) is not int or not 1 <= fixed_pickup_chunks <= 12
+        ):
+            raise ValueError("fixed_pickup_chunks must be an integer from 1 to 12")
+        self._fixed_pickup_chunks = fixed_pickup_chunks
         self.environment = environment
         self._env_spec = get_env_spec(environment)
         self.reasoning = reasoning
@@ -536,24 +549,37 @@ class RLToolkit(Toolkit):
         )
 
         if use_vla:
-            if not callable(getattr(self._primitives, "pick_up", None)):
+            if not callable(getattr(self._primitives, "pick_up", None)) or not getattr(
+                self._primitives, "supports_pickup", True
+            ):
                 raise ValueError(f"{environment} does not support pick_up")
+            if self._fixed_pickup_chunks is None:
+                self._fixed_pickup_chunks = getattr(self._primitives, "default_pickup_chunks", None)
             self.add_tool(publish_tool_schema(self.pick_up))
 
-    @tool
-    def pick_up(
-        self,
-        instruction: Annotated[str, Field(min_length=1, pattern=r"\S")],
-        chunks: Annotated[int, Field(ge=1, le=8)] = 4,
-    ) -> ToolResult:
-        """Ask the visual grasp policy to approach, grasp and lift a visible object. Inspect the returned camera views to decide whether to continue the grasp or use execute_actions to transport and place the object.
+    @property
+    def pick_up(self) -> Tool:
+        """Declare the same budget to the planner and the tool argument validator."""
+        low, high, default = 1, 8, 4
+        help_text = "Number of eight-control-step action chunks to run, from 1 to 8 (default 4)."
+        if self._fixed_pickup_chunks is not None:
+            low = high = default = self._fixed_pickup_chunks
+            help_text = f"Number of eight-control-step action chunks to run, fixed at {default}."
 
-        Args:
-            instruction: Write one English command in the exact form "Pick up the <object description>".
-                Describe one visible target, as in "Pick up the green cube".
-            chunks: Number of eight-control-step action chunks to run, from 1 to 8 (default 4).
-        """
-        return ToolResult(data=self._primitives.pick_up(instruction, chunks))
+        @tool
+        def pick_up(
+            instruction: Annotated[str, Field(min_length=1, pattern=r"\S")],
+            chunks: Annotated[int, Field(ge=low, le=high, description=help_text)] = default,
+        ) -> ToolResult:
+            """Ask the visual grasp policy to approach, grasp and lift a visible object. Inspect the returned camera views to decide whether to continue the grasp or use execute_actions to transport and place the object.
+
+            Args:
+                instruction: Write one English command in the exact form "Pick up the <object description>".
+                    Describe one visible target, as in "Pick up the green cube".
+            """
+            return ToolResult(data=self._primitives.pick_up(instruction, chunks))
+
+        return pick_up
 
     def _register_common_tools(self) -> None:
         """Register no filesystem tools; rollouts use only robot tools."""
@@ -706,7 +732,7 @@ class RLToolkit(Toolkit):
             data = {"status": result["status"]}
             if "reason" in result:
                 data["reason"] = result["reason"]
-        if self._env_spec.merge_action_result_fields:
+        if self._env_spec.merge_action_result_fields or command["action"] == "pick_up":
             data.update(result)
         for key in (
             "position_error_m",

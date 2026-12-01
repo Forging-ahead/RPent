@@ -236,6 +236,7 @@ class _WorkerSessionHost:
             reasoning=reasoning,
             include_jaw_mm=include_jaw_mm,
             use_vla=bool(req.get("use_vla", False)),
+            fixed_pickup_chunks=task.get("fixed_pickup_chunks"),
         )
         self._toolkit = toolkit
         has_gripper = bool(
@@ -243,11 +244,13 @@ class _WorkerSessionHost:
         )
         effective_jaw_mm = include_jaw_mm and has_gripper
         toolkit.include_jaw_mm = effective_jaw_mm
+        tools = toolkit.list_tools()
         sys_prompt, usr_msg = render_prompts(
             self.environment,
             reasoning=reasoning,
             max_actions_per_call=max_actions,
             include_jaw_mm=effective_jaw_mm,
+            available_tools=[tool.name for tool in tools],
         )
         init_obs = toolkit.initial_observation()
         init_state_id = self._backend.extract_init_state_id(task, env)
@@ -255,7 +258,7 @@ class _WorkerSessionHost:
             "environment": self.environment,
             "system_prompt": sys_prompt,
             "user_message": usr_msg,
-            "tools": openai_tool_schemas(toolkit.list_tools()),
+            "tools": openai_tool_schemas(tools),
             "initial_observation": init_obs.to_text(),
             "image_cameras": [
                 str(item["camera"]) for item in init_obs.data.get("images", [])

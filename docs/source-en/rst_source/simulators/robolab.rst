@@ -165,6 +165,9 @@ For SimPool rollouts, set ``RPENT_ROBOLAB_DAIBO_CAMERA=1`` before starting the s
 Start the Daibo π0.5 pickup service and set ``RPENT_PI05_URL`` to its base URL in the SimPool worker environment.
 Pass ``--use-vla`` to ``python -m robots.rl.rollout`` to offer the planner ``pick_up``, or omit the flag to use the same calibration with the standard tools.
 
+Each action chunk predicts eight control steps from fresh camera images and joint state. The planner can request one to eight chunks per call and defaults to four.
+To fix the budget across an experiment, set ``fixed_pickup_chunks`` to an integer from 1 to 12 in each task JSON record. A value of 12 gives the policy up to 96 control steps per call. The tool returns early if the episode ends.
+
 View Results
 ------------
 

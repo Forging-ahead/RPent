@@ -105,6 +105,16 @@ def test_prompts_all_envs(env: str):
     assert usr_m.strip()
 
 
+@pytest.mark.parametrize("pickup", [False, True])
+def test_first_turn_lists_the_published_actions(pickup):
+    actions = ["back_project", "execute_actions"] + (["pick_up"] if pickup else [])
+    prompt, _ = render_prompts("libero", available_tools=["view_env", *actions])
+    instruction = next(line for line in prompt.splitlines() if "on turn 1" in line)
+    assert f"({', '.join(actions)}) on turn 1" in instruction
+    assert "segment" not in instruction
+    assert ("pick_up" in instruction) == pickup
+
+
 def test_action_batch_declarations():
     for cls in (ActionBatch, DualArmBatch, MobileBatch, PositionActionBatch):
         assert hasattr(cls(None), "execute_actions")

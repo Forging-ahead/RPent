@@ -31,6 +31,7 @@ from robots.rl.envs.servo import (
 from robots.rl.geometry import Coordinates, grasp_axes, world_from_depth
 from robots.rl.perception import RecordedPerception
 from robots.robolab.access import CAMERAS
+from robots.robolab.geometry import fr3_pickup_rotation
 from rpent.tools import ToolResult
 from rpent.tools.toolkit import ToolCancelled
 from rpent.utils.transforms import quaternion_wxyz, rotation_from_wxyz
@@ -71,8 +72,12 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             segment_min_score=self._config.segment_min_score,
         )
         calibration = self.env.coordinate_calibration()
-        self._pickup_axes = calibration.get("pickup_axes_in_flange")
         self.coordinates = Coordinates.from_control(calibration)
+        self._pickup_base_rotation = (
+            np.asarray(calibration["coordinate_calibration"]["base_rotation"])
+            if calibration.get("pickup_axes_in_flange") is not None
+            else None
+        )
         self.tool_rotation = grasp_axes(
             calibration["left_to_right_in_flange"],
             calibration["flange_to_tcp_in_flange"],
@@ -199,11 +204,10 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
         """Execute bounded π0.5 chunks using the existing acknowledged IK step."""
         from robots.robolab.pickup import predict
 
-        if self._pickup_axes is None:
+        if self._pickup_base_rotation is None:
             raise ValueError("pick_up requires the calibrated RoboLab wrist camera")
-        if not instruction.strip() or not 1 <= chunks <= 8:
-            raise ValueError("pick_up requires an instruction and 1 to 8 chunks")
-        axes = np.asarray(self._pickup_axes)
+        if not instruction.strip() or not 1 <= chunks <= 12:
+            raise ValueError("pick_up requires an instruction and 1 to 12 chunks")
         start = self.env_steps
         executed = 0
         for _ in range(chunks):
@@ -211,11 +215,13 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
                 break
             self._check_cancelled()
             origin = self._tcp_world().copy()
-            anchor = self._measure_native().rotation @ axes
             pads = np.asarray(self._motion["pad_centres_world_m"])
             state = np.r_[
                 self._motion["arm_joint_pos"], np.linalg.norm(pads[0] - pads[1])
             ].astype(np.float32)
+            anchor = self._pickup_base_rotation @ fr3_pickup_rotation(state[:7])
+            # Apply the SFT spatial rotation delta to the measured native flange.
+            flange_in_anchor = anchor.T @ self._measure_native().rotation
             vision = self.env.get_obs()["vision"]
             offsets, rotations, openings = predict(
                 vision, state, instruction, self.env_steps // 8
@@ -224,7 +230,7 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             for offset, rotation, opening in zip(offsets, rotations, openings):
                 if self.ended:
                     break
-                flange = anchor @ rotation @ axes.T
+                flange = anchor @ rotation @ flange_in_anchor
                 xyz = self._site_target(
                     origin + anchor @ offset, flange, self._measure_native()
                 )

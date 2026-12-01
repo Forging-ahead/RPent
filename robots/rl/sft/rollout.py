@@ -614,7 +614,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--use-vla", action=argparse.BooleanOptionalAction, default=False,
-        help="Offer the RoboLab pick_up policy as a planner tool",
+        help="Offer the I-ep1 pick_up tool on a supported single-arm task",
     )
     parser.add_argument(
         "--context-management",

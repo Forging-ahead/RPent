@@ -20,6 +20,7 @@ import json
 import numpy as np
 import pytest
 from PIL import Image
+from scipy.spatial.transform import Rotation
 
 from rpent.session import EnvState
 from rpent.utils.transforms import rotation_from_wxyz
@@ -132,9 +133,12 @@ def test_binary_gripper_closure_keeps_contact_midpoint(tmp_path):
     np.testing.assert_allclose(primitive.measure().xyz, start, atol=0.004)
 
 
-@pytest.mark.parametrize("success_step,steps,chunks,images", [(None, 32, 4, 2), (11, 11, 2, 0)])
+@pytest.mark.parametrize(
+    "fixed,success_step,steps,chunks,images",
+    [(None, None, 32, 4, 2), (None, 11, 11, 2, 0), (12, None, 96, 12, 2), (12, 43, 43, 6, 0)],
+)
 def test_pickup_keeps_chunk_anchor_and_stops_on_native_success(
-    tmp_path, monkeypatch, success_step, steps, chunks, images
+    tmp_path, monkeypatch, fixed, success_step, steps, chunks, images
 ):
     from robots.rl.server import _WorkerSessionHost
 
@@ -159,13 +163,18 @@ def test_pickup_keeps_chunk_anchor_and_stops_on_native_success(
     env.success_step = success_step
     host = _WorkerSessionHost("robolab", None, 10.0, None, None, 2)
     monkeypatch.setattr(host, "_build_env", lambda *args, **kwargs: env)
+    task = {"task_name": "BananaInBowlTask", "seed": 0}
+    if fixed is not None:
+        task["fixed_pickup_chunks"] = fixed
     opened = host.open({
-        "task": {"task_name": "BananaInBowlTask", "seed": 0},
+        "task": task,
         "output_dir": str(tmp_path), "use_vla": True,
     })
     functions = {tool["function"]["name"]: tool["function"] for tool in opened["tools"]}
     instruction_schema = functions["pick_up"]["parameters"]["properties"]["instruction"]
     assert "Pick up the <object description>" in instruction_schema["description"]
+    budget = functions["pick_up"]["parameters"]["properties"]["chunks"]
+    assert (budget["minimum"], budget["maximum"]) == ((fixed, fixed) if fixed else (1, 8))
     primitive = host._toolkit._primitives
     tcp = primitive._tcp_world().copy()
     result = host.execute({"name": "pick_up", "arguments": {"instruction": "Pick up the banana."}})
@@ -175,8 +184,47 @@ def test_pickup_keeps_chunk_anchor_and_stops_on_native_success(
     assert len(result["images"]) == images
     assert result["done"] == result["success"] == (success_step is not None)
     assert seeds == list(range(chunks))
-    np.testing.assert_allclose(primitive._tcp_world(), tcp + [0, 0, 0.01 * chunks])
+    # Daibo fr3_fk for the joint vector [0, 1, 2, 3, 4, 5, 6].
+    sft_z = np.array([0.08471520, -0.82984412, 0.55152703])
+    np.testing.assert_allclose(primitive._tcp_world(), tcp + 0.01 * chunks * sft_z)
     host.close()
+
+
+def test_pickup_transfers_sft_base_delta_to_native_flange(tmp_path, monkeypatch):
+    base = Rotation.from_euler("xyz", [0.2, -0.3, 0.7]).as_matrix()
+    # At RoboLab's reset joint configuration the stock FR3 axes are +X, -Y, -Z.
+    joints = np.pi * np.array([0, -0.2, 0, -0.8, 0, 0.6, 0])
+    sft = base @ np.diag([1.0, -1.0, -1.0])
+    local_turn = Rotation.from_euler("x", 0.31).as_matrix()
+
+    class PickupScene(NativeScene):
+        def coordinate_calibration(self):
+            calibration = super().coordinate_calibration()
+            calibration["coordinate_calibration"]["base_rotation"] = base
+            calibration["pickup_axes_in_flange"] = Rotation.from_euler(
+                "z", np.pi / 2
+            ).as_matrix()
+            return calibration
+
+        def get_motion_state(self):
+            return {**super().get_motion_state(), "arm_joint_pos": joints}
+
+    def predict(vision, state, instruction, seed):
+        return [[0.01, 0, 0]] * 8, [local_turn] * 8, [1.0] * 8
+
+    monkeypatch.setattr("robots.robolab.pickup.predict", predict)
+    env = PickupScene()
+    env.quat = Rotation.from_euler("y", 0.6).as_quat()[[3, 0, 1, 2]]
+    adapter = make_primitives(env, tmp_path)
+    tcp = adapter._tcp_world().copy()
+    flange = rotation_from_wxyz(env.quat).as_matrix()
+    adapter.pick_up("Pick up the banana.", chunks=1)
+    np.testing.assert_allclose(adapter._tcp_world(), tcp + base[:, 0] * 0.01, atol=1e-8)
+    np.testing.assert_allclose(
+        rotation_from_wxyz(env.quat).as_matrix(),
+        sft @ local_turn @ sft.T @ flange,
+        atol=1e-7,
+    )
 
 
 def test_recorded_observation_preserves_native_timeout_and_depth(tmp_path):
