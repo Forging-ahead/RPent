@@ -28,10 +28,10 @@ from robots.rl.envs.servo import (
     ControlConfig,
     Measurement,
     _clip_norm,
-    _stalled,
 )
 from robots.rl.geometry import Coordinates, grasp_axes
 from robots.rl.perception import RecordedPerception
+from robots.rl.pickup import PandaPickup
 from rpent.tools import ToolResult
 
 SIM_CAMERAS: dict[str, str] = {"agentview": "agentview", "wrist": "robot0_eye_in_hand"}
@@ -58,6 +58,7 @@ class LocalLiberoEnv:
         from robots.libero.suites import resolve_libero_type
 
         os.environ["LIBERO_TYPE"] = resolve_libero_type(suite, libero_type)
+        self.pickup_suite = os.environ["LIBERO_TYPE"] == "standard"
         # Skip per-step offscreen camera rendering during training physics loops;
         # OffScreenRenderEnv keeps has_offscreen_renderer=True so capture() still
         # renders RGB-D on demand via render_camera().
@@ -110,6 +111,9 @@ class LocalLiberoEnv:
             camera_name=camera_name, height=height, width=width
         )
 
+    def pickup_frame(self):
+        return self._facade.pickup_frame()
+
     def get_task_language(self) -> str:
         return str(self._facade.get_task_language() or "")
 
@@ -117,7 +121,7 @@ class LocalLiberoEnv:
         self._facade.close()
 
 
-class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
+class LiberoRLPrimitives(PandaPickup, CartesianServoMixin, RecordedPerception):
     """Servo one LIBERO Franka Panda arm and query recorded RGB-D views."""
 
     cameras = tuple(SIM_CAMERAS)
@@ -144,6 +148,9 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
         )
         self._config = config
         control = env.last_obs["control_state"]
+        self.supports_pickup = bool(
+            getattr(env, "pickup_suite", False) and control.get("panda_pickup")
+        )
         self.coordinates = Coordinates.from_control(control)
         self.tool_rotation = grasp_axes(
             control["jaw_slide_axes_site"][0], control["wrist_to_site_in_site"]
@@ -156,6 +163,27 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
     @property
     def ended(self) -> bool:
         return self.env.terminated or self.env.truncated
+
+    def _pickup_frame(self):
+        frame = self.env.pickup_frame()
+        site = self._measure_native()
+        self._pickup_axes_in_site = site.rotation.T @ frame.grasp_to_world[:3, :3]
+        self._pickup_tcp_in_site = site.rotation.T @ (
+            frame.grasp_to_world[:3, 3] - site.xyz
+        )
+        return frame
+
+    def _pickup_step(self, xyz, rotation, opening):
+        site = self._measure_native()
+        native_rotation = rotation @ self._pickup_axes_in_site.T
+        offset = self.env.last_obs["control_state"].get(
+            "pickup_tcp_in_site", self._pickup_tcp_in_site
+        )
+        action, _, _ = self._pose_action(
+            site, xyz - native_rotation @ offset, native_rotation
+        )
+        action[6] = -np.sign(opening - site.opening)
+        self._step(action)
 
     def native_success(self) -> bool:
         return bool(self.env.terminated)
@@ -269,7 +297,9 @@ class LiberoRLPrimitives(CartesianServoMixin, RecordedPerception):
     def set_gripper(self, opening: float) -> ToolResult:
         """Drive the gripper to a normalized opening while holding the end-effector pose."""
 
-        def _apply(action: np.ndarray, _opening: float, error: float, within: bool) -> None:
+        def _apply(
+            action: np.ndarray, _opening: float, error: float, within: bool
+        ) -> None:
             action[6] = 0.0 if within else float(-np.sign(error))
 
         return self._run_set_gripper(opening, apply_gripper=_apply)

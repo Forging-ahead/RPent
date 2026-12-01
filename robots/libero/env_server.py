@@ -269,6 +269,9 @@ class LiberoEnvFacade(BaseEnvFacade):
             to_numpy_tree(info),
         )
 
+    def pickup_frame(self):
+        return self._env.env.workers[self._env_idx].get_env_attr("rpent_pickup_frame")
+
     def raw_obs(self) -> dict:
         return to_numpy_tree(self._env.current_raw_obs[self._env_idx])
 

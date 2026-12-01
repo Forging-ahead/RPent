@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import random
+
 import numpy as np
 
 from rpent.robots.components.am_contracts import AMControlSpec
@@ -34,6 +36,7 @@ class ControlObservation:
     def reset(self, *args, **kwargs):
         """Invalidate calibration when the native scene resets."""
         self._coordinate_calibration = None
+        self._track_pickup_tcp = False
         return self.env.reset(*args, **kwargs)
 
     @staticmethod
@@ -105,6 +108,99 @@ class ControlObservation:
             }
         return {"coordinate_calibration": self._coordinate_calibration}
 
+    def _pickup_pads(self, robot, arm):
+        model, data = self.env.sim.model, self.env.sim.data
+        prefix = robot.gripper[arm].naming_prefix
+        pads = [model.geom_name2id(prefix + f"finger{i}_pad_collision") for i in (1, 2)]
+        joint = model.joint_name2id(robot.gripper[arm].joints[0])
+        outward = data.xaxis[joint].copy()
+        centers = data.geom_xpos[pads]
+        # Project each oriented pad box onto the left finger's slide axis.
+        radii = [
+            abs(outward @ data.geom_xmat[i].reshape(3, 3)) @ model.geom_size[i]
+            for i in pads
+        ]
+        inner = [centers[0] - outward * radii[0], centers[1] + outward * radii[1]]
+        return (
+            (inner[0] + inner[1]) / 2,
+            max(0.0, (inner[0] - inner[1]) @ outward),
+            outward,
+        )
+
+    @staticmethod
+    def _pickup_rgb(sim, name, pose, k):
+        import cv2
+
+        from robots.rl.pickup import RGB_HEIGHT, RGB_WIDTH
+
+        # The native renderer uses the current world camera pose and a centred
+        # pinhole. Restore the benchmark camera even when a render fails.
+        idx = sim.model.camera_name2id(name)
+        pos = sim.data.cam_xpos[idx].copy()
+        mat = sim.data.cam_xmat[idx].copy()
+        fovy = sim.model.cam_fovy[idx]
+        fy = k[1, 1]
+        try:
+            sim.data.cam_xpos[idx] = pose[:3, 3]
+            sim.data.cam_xmat[idx] = pose[:3, :3].reshape(9)
+            sim.model.cam_fovy[idx] = np.rad2deg(2 * np.arctan(RGB_HEIGHT / (2 * fy)))
+            rgb = sim.render(width=RGB_WIDTH, height=RGB_HEIGHT, camera_name=name)[
+                ::-1
+            ].copy()
+        finally:
+            sim.data.cam_xpos[idx] = pos
+            sim.data.cam_xmat[idx] = mat
+            sim.model.cam_fovy[idx] = fovy
+        k_native = np.array(
+            [[fy, 0, RGB_WIDTH / 2], [0, fy, RGB_HEIGHT / 2], [0, 0, 1]]
+        )
+        return cv2.warpAffine(
+            rgb, (k @ np.linalg.inv(k_native))[:2], (RGB_WIDTH, RGB_HEIGHT)
+        )
+
+    @property
+    def rpent_pickup_frame(self):
+        """Capture the policy cameras, measured joints and grasp pose without a physics step."""
+        from robots.rl.pickup import (
+            EXTERNAL_IN_BASE,
+            EXTERNAL_K,
+            WRIST_K,
+            PickupFrame,
+            pickup_axes,
+            wrist_in_grasp,
+        )
+
+        native = self.env
+        while hasattr(native, "env"):
+            native = native.env
+        sim = native.sim
+        robot = native.robots[0]
+        arm = robot.arms[0]
+        tcp, width, outward = self._pickup_pads(robot, arm)
+        flange = sim.model.body_name2id(robot.robot_model.eef_name[arm])
+        z = tcp - sim.data.body_xpos[flange]
+        z -= outward * (outward @ z)
+        grasp = np.eye(4)
+        grasp[:3, :3] = pickup_axes(outward, z)
+        grasp[:3, 3] = tcp
+        base_id = sim.model.body_name2id(robot.robot_model.naming_prefix + "link0")
+        base = np.eye(4)
+        base[:3, :3] = sim.data.body_xmat[base_id].reshape(3, 3)
+        base[:3, 3] = sim.data.body_xpos[base_id]
+        exterior = self._pickup_rgb(
+            sim, "agentview", base @ EXTERNAL_IN_BASE, EXTERNAL_K
+        )
+        wrist = self._pickup_rgb(
+            sim, "robot0_eye_in_hand", grasp @ wrist_in_grasp(), WRIST_K
+        )
+        joint_names = [
+            robot.robot_model.naming_prefix + f"joint{i}" for i in range(1, 8)
+        ]
+        q = sim.data.qpos[[sim.model.get_joint_qpos_addr(name) for name in joint_names]]
+        state = np.r_[q, width].astype(np.float32)
+        self._track_pickup_tcp = True
+        return PickupFrame(exterior, wrist, state, grasp)
+
     @property
     def rpent_control_state(self) -> dict:
         """Read MuJoCo's site frame and the active OSC controller configuration."""
@@ -136,7 +232,17 @@ class ControlObservation:
                 @ native.sim.model.jnt_axis[joint]
             )
             jaw_axes.append(site_rotation.T @ axis_world)
+        pickup = {}
+        if getattr(self, "_track_pickup_tcp", False):
+            tcp, _, _ = self._pickup_pads(robot, arm)
+            pickup["pickup_tcp_in_site"] = site_rotation.T @ (
+                tcp - native.sim.data.site_xpos[site]
+            )
         return {
+            **pickup,
+            "panda_pickup": type(robot.robot_model).__name__
+            in {"Panda", "OnTheGroundPanda", "MountedPanda"}
+            and type(robot.gripper[arm]).__name__ == "PandaGripper",
             **self._general_state(native, robot, arm),
             "jaw_slide_axes_site": np.asarray(jaw_axes),
             "xyz": native.sim.data.site_xpos[site].copy(),
@@ -154,10 +260,12 @@ class ControlObservation:
         }
 
 
-def wrap_factory(factory):
-    """Wrap one existing RLinf factory; no simulator import or environment clone."""
+def wrap_factory(factory, seed):
+    """Seed scene construction as well as the native reset inside each child."""
 
     def create():
+        random.seed(seed)
+        np.random.seed(seed)
         return ControlObservation(factory())
 
     return create
@@ -169,7 +277,10 @@ def controlled_env_type():
 
     class ControlledLiberoEnv(LiberoEnv):
         def get_env_fns(self):
-            return [wrap_factory(factory) for factory in super().get_env_fns()]
+            return [
+                wrap_factory(factory, int(self.seed) + index)
+                for index, factory in enumerate(super().get_env_fns())
+            ]
 
     return ControlledLiberoEnv
 
