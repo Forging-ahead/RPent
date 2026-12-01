@@ -161,6 +161,10 @@ Dashboard shares Pi0.5 across tasks and creates a fresh environment for each
 task. With ``--policy-backend none``, it starts only the environment and
 exposes native actions without a VLA component or ``pi05_act``.
 
+For SimPool rollouts, set ``RPENT_ROBOLAB_DAIBO_CAMERA=1`` before starting the simulator to apply the Daibo wrist-camera and gripper calibration.
+Start the Daibo π0.5 pickup service and set ``RPENT_PI05_URL`` to its base URL in the SimPool worker environment.
+Pass ``--use-vla`` to ``python -m robots.rl.rollout`` to offer the planner ``pick_up``, or omit the flag to use the same calibration with the standard tools.
+
 View Results
 ------------
 

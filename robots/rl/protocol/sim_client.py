@@ -69,6 +69,7 @@ class SimPoolClient:
         max_actions_per_call: int = 3,
         reasoning: bool = True,
         include_jaw_mm: bool = True,
+        use_vla: bool = False,
         record_artifacts: bool = False,
         output_dir: str | None = None,
         max_infra_retries: int = 0,
@@ -99,6 +100,8 @@ class SimPoolClient:
                     "record_artifacts": record_artifacts,
                     "output_dir": output_dir if (record_artifacts and output_dir) else None,
                 }
+                if use_vla:
+                    payload["use_vla"] = True
                 if cohort_id is not None:
                     payload["cohort_id"] = cohort_id
                 try:

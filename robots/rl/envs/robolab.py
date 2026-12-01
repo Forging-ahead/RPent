@@ -71,6 +71,7 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             segment_min_score=self._config.segment_min_score,
         )
         calibration = self.env.coordinate_calibration()
+        self._pickup_axes = calibration.get("pickup_axes_in_flange")
         self.coordinates = Coordinates.from_control(calibration)
         self.tool_rotation = grasp_axes(
             calibration["left_to_right_in_flange"],
@@ -193,6 +194,48 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             float(np.linalg.norm(offset)),
             float(np.linalg.norm(rotvec)),
         )
+
+    def pick_up(self, instruction: str, chunks: int = 4) -> dict[str, Any]:
+        """Execute bounded π0.5 chunks using the existing acknowledged IK step."""
+        from robots.robolab.pickup import predict
+
+        if self._pickup_axes is None:
+            raise ValueError("pick_up requires the calibrated RoboLab wrist camera")
+        if not instruction.strip() or not 1 <= chunks <= 8:
+            raise ValueError("pick_up requires an instruction and 1 to 8 chunks")
+        axes = np.asarray(self._pickup_axes)
+        start = self.env_steps
+        executed = 0
+        for _ in range(chunks):
+            if self.ended:
+                break
+            self._check_cancelled()
+            origin = self._tcp_world().copy()
+            anchor = self._measure_native().rotation @ axes
+            pads = np.asarray(self._motion["pad_centres_world_m"])
+            state = np.r_[
+                self._motion["arm_joint_pos"], np.linalg.norm(pads[0] - pads[1])
+            ].astype(np.float32)
+            vision = self.env.get_obs()["vision"]
+            offsets, rotations, openings = predict(
+                vision, state, instruction, self.env_steps // 8
+            )
+            executed += 1
+            for offset, rotation, opening in zip(offsets, rotations, openings):
+                if self.ended:
+                    break
+                flange = anchor @ rotation @ axes.T
+                xyz = self._site_target(
+                    origin + anchor @ offset, flange, self._measure_native()
+                )
+                self._opening_target = float(opening)
+                self._step(np.r_[xyz, quaternion_wxyz(Rotation.from_matrix(flange))])
+        return {
+            "status": self._ended_reason() if self.ended else "executed",
+            "executed_chunks": executed,
+            "executed_steps": self.env_steps - start,
+            "env_steps": self.env_steps,
+        }
 
     def _move_world_pose(self, target: np.ndarray, goal: np.ndarray) -> ToolResult:
         """Servo the pad midpoint by recomputing the flange target each step."""

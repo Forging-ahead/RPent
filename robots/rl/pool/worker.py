@@ -235,6 +235,7 @@ class _WorkerSessionHost:
             max_actions_per_call=max_actions,
             reasoning=reasoning,
             include_jaw_mm=include_jaw_mm,
+            use_vla=bool(req.get("use_vla", False)),
         )
         self._toolkit = toolkit
         has_gripper = bool(

@@ -38,6 +38,7 @@ class OpenRequest(BaseModel):
     max_actions_per_call: int = 3
     reasoning: bool = True
     include_jaw_mm: bool = False
+    use_vla: bool = False
     record_artifacts: bool = False
     output_dir: str | None = None
 

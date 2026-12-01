@@ -138,6 +138,8 @@ RoboLab
 
 要使用 Dashboard，将 ``--task BananaInBowlTask --seed 0`` 改为 ``--dashboard``，再通过 ``/rpent-task BananaInBowlTask 0`` 创建任务。Dashboard 在多个任务间共用 Pi0.5，并为每个任务创建新环境；传入 ``--policy-backend none`` 时，仅启动环境并提供原生动作，不显示 VLA 组件或 ``pi05_act``。
 
+用 SimPool 跑回合时，在启动模拟器前设置 ``RPENT_ROBOLAB_DAIBO_CAMERA=1``\ ，让腕部相机和夹爪采用戴波的标定。启动戴波的 π0.5 抓取服务，把服务的基础地址填入 SimPool worker 的环境变量 ``RPENT_PI05_URL``\ 。运行 ``python -m robots.rl.rollout`` 时加上 ``--use-vla``\ ，规划器就可以调用 ``pick_up``\ ；省略开关即可在同一标定下使用原有工具。
+
 查看结果
 --------
 

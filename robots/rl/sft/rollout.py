@@ -128,6 +128,7 @@ async def run_episode(
     image_size: int | None = None,
     max_actions_per_call: int = 3,
     include_jaw_mm: bool = True,
+    use_vla: bool = False,
     record_artifacts: bool = False,
     output_dir: Path | None = None,
     request_timeout_s: float = 600.0,
@@ -183,6 +184,7 @@ async def run_episode(
                 max_actions_per_call=max_actions_per_call,
                 reasoning=thinking,
                 include_jaw_mm=include_jaw_mm,
+                use_vla=use_vla,
                 record_artifacts=record_artifacts,
                 output_dir=(
                     str(output_dir) if (record_artifacts and output_dir) else None
@@ -468,6 +470,7 @@ async def run_episode(
                 "image_size": image_size,
                 "max_actions_per_call": max_actions_per_call,
                 "include_jaw_mm": include_jaw_mm,
+                "use_vla": use_vla,
                 "compaction": (
                     {
                         "strategy": compaction.strategy,
@@ -608,6 +611,10 @@ def _build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Expose measured physical gripper jaw_mm (mm) in robot state feedback",
+    )
+    parser.add_argument(
+        "--use-vla", action=argparse.BooleanOptionalAction, default=False,
+        help="Offer the RoboLab pick_up policy as a planner tool",
     )
     parser.add_argument(
         "--context-management",
@@ -781,6 +788,7 @@ def main() -> None:
                             image_size=args.image_size,
                             max_actions_per_call=args.max_actions_per_call,
                             include_jaw_mm=args.include_jaw_mm,
+                            use_vla=args.use_vla,
                             record_artifacts=args.record_artifacts,
                             output_dir=ep_dir,
                             request_timeout_s=args.request_timeout_s,

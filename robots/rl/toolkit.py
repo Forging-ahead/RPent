@@ -481,6 +481,7 @@ class RLToolkit(Toolkit):
         max_actions_per_call: int = 3,
         reasoning: bool = True,
         include_jaw_mm: bool = False,
+        use_vla: bool = False,
     ) -> None:
         self.environment = environment
         self._env_spec = get_env_spec(environment)
@@ -533,6 +534,25 @@ class RLToolkit(Toolkit):
                 perception=self._primitives,
             )
         )
+
+        if use_vla:
+            if not callable(getattr(self._primitives, "pick_up", None)):
+                raise ValueError(f"{environment} does not support pick_up")
+            self.add_tool(publish_tool_schema(self.pick_up))
+
+    @tool
+    def pick_up(
+        self,
+        instruction: Annotated[str, Field(min_length=1, pattern=r"\S")],
+        chunks: Annotated[int, Field(ge=1, le=8)] = 4,
+    ) -> ToolResult:
+        """Ask the visual grasp policy to approach, grasp and lift a visible object. Inspect the returned camera views to decide whether to continue the grasp or use execute_actions to transport and place the object.
+
+        Args:
+            instruction: Short pickup instruction naming one visible object.
+            chunks: Number of eight-control-step action chunks to run, from 1 to 8 (default 4).
+        """
+        return ToolResult(data=self._primitives.pick_up(instruction, chunks))
 
     def _register_common_tools(self) -> None:
         """Register no filesystem tools; rollouts use only robot tools."""
@@ -713,6 +733,14 @@ class RLToolkit(Toolkit):
                 - capture_started
             )
             self._recorded_env_steps = self._primitives.env_steps
+        if (
+            command["action"] == "pick_up"
+            and not self._primitives.ended
+            and "error" not in data
+        ):
+            images, summaries = self._collect_views("all", self._primitives.latest_step)
+            data["observation"] = {"step": step, "camera": "all", "images": summaries}
+            return ToolResult(data=data, images=images)
         return ToolResult(data=data)
 
     def solved(self) -> bool:

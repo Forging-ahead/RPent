@@ -132,6 +132,51 @@ def test_binary_gripper_closure_keeps_contact_midpoint(tmp_path):
     np.testing.assert_allclose(primitive.measure().xyz, start, atol=0.004)
 
 
+@pytest.mark.parametrize("success_step,steps,chunks,images", [(None, 32, 4, 2), (11, 11, 2, 0)])
+def test_pickup_keeps_chunk_anchor_and_stops_on_native_success(
+    tmp_path, monkeypatch, success_step, steps, chunks, images
+):
+    from robots.rl.server import _WorkerSessionHost
+
+    class PickupScene(NativeScene):
+        def coordinate_calibration(self):
+            return {**super().coordinate_calibration(), "pickup_axes_in_flange": np.eye(3)}
+
+        def get_motion_state(self):
+            return {**super().get_motion_state(), "arm_joint_pos": np.arange(7)}
+
+    seeds = []
+
+    def predict(vision, state, instruction, seed):
+        assert "wrist_cam" in vision and "over_shoulder_left_camera" in vision
+        assert instruction == "Pick up the banana."
+        np.testing.assert_allclose(state, [0, 1, 2, 3, 4, 5, 6, 0.08])
+        seeds.append(seed)
+        return np.tile([0, 0, 0.01], (8, 1)), np.tile(np.eye(3), (8, 1, 1)), np.ones(8)
+
+    monkeypatch.setattr("robots.robolab.pickup.predict", predict)
+    env = PickupScene()
+    env.success_step = success_step
+    host = _WorkerSessionHost("robolab", None, 10.0, None, None, 2)
+    monkeypatch.setattr(host, "_build_env", lambda *args, **kwargs: env)
+    opened = host.open({
+        "task": {"task_name": "BananaInBowlTask", "seed": 0},
+        "output_dir": str(tmp_path), "use_vla": True,
+    })
+    assert "pick_up" in {tool["function"]["name"] for tool in opened["tools"]}
+    primitive = host._toolkit._primitives
+    tcp = primitive._tcp_world().copy()
+    result = host.execute({"name": "pick_up", "arguments": {"instruction": "Pick up the banana."}})
+    receipt = json.loads(result["text"])
+    assert receipt["executed_chunks"] == chunks
+    assert receipt["executed_steps"] == receipt["env_steps"] == steps
+    assert len(result["images"]) == images
+    assert result["done"] == result["success"] == (success_step is not None)
+    assert seeds == list(range(chunks))
+    np.testing.assert_allclose(primitive._tcp_world(), tcp + [0, 0, 0.01 * chunks])
+    host.close()
+
+
 def test_recorded_observation_preserves_native_timeout_and_depth(tmp_path):
     env = NativeScene()
     env.end_step = 1

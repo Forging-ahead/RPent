@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -154,12 +155,19 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
         self.instruction = instruction
         self.step_count = 0
+        self.video = None
         self.robot = env.scene["robot"]
         self._body_indices = {
             name: self.robot.body_names.index(name)
             for name in ("panda_link0", "base_link", *_JAWS)
         }
         self._finger_index = self.robot.joint_names.index("finger_joint")
+        self._pickup_joints = (
+            [self.robot.joint_names.index(f"panda_joint{i}") for i in range(1, 8)]
+            if os.environ.get("RPENT_ROBOLAB_DAIBO_CAMERA") == "1"
+            else None
+        )
+        self._wrist_affine = None
         self._pad_offsets = _pad_offsets(self.robot.cfg.spawn.usd_path)
         self._calibration = self._measure_calibration()
         wrist = _prim(env, env.cfg.scene.wrist_cam)
@@ -169,6 +177,8 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         self._wrist_in_flange = np.asarray(
             UsdGeom.Xformable(wrist).GetLocalTransformation()
         ).T
+        if self._pickup_joints is not None:
+            self._calibrate_pickup_wrist(wrist)
         self._rpc.update(
             {
                 "env.get_env_meta": self.get_env_meta,
@@ -189,6 +199,61 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
     def get_task_language(self) -> str:
         """Return the native task instruction."""
         return self.instruction
+
+    def _calibrate_pickup_wrist(self, wrist) -> None:
+        """Match the pickup checkpoint's rig-0 wrist mount and pinhole."""
+        from pxr import UsdGeom
+        from scipy.spatial.transform import Rotation
+
+        from robots.rl.geometry import grasp_axes
+        from rpent.utils.transforms import quaternion_wxyz
+
+        jaw = np.asarray(self._calibration["left_to_right_in_flange"])
+        tcp = np.asarray(self._calibration["flange_to_tcp_in_flange"])
+        axes = grasp_axes(jaw, tcp)
+        if axes[:, 0] @ jaw < 0:
+            axes[:, :2] *= -1
+        self._calibration["pickup_axes_in_flange"] = axes.tolist()
+        camera = self.env.scene["wrist_cam"]
+        if tuple(camera.data.output["rgb"].shape[1:3]) != (720, 1280):
+            raise ValueError("Pickup calibration requires a 1280x720 wrist camera")
+        mount = np.eye(4)
+        mount[:3, 3] = tcp + axes @ (
+            np.array([-0.0111594, -0.0986077, 0.118217]) - [0, 0, 0.262]
+        )
+        mount[:3, :3] = axes @ rotation_from_wxyz(
+            [-0.0406168, 0.00948838, 0.969315, -0.242259]
+        ).as_matrix()
+        camera._view.set_local_poses(
+            [mount[:3, 3].tolist()],
+            [quaternion_wxyz(Rotation.from_matrix(mount[:3, :3])).tolist()],
+        )
+        self._wrist_in_flange = np.asarray(
+            UsdGeom.Xformable(wrist).GetLocalTransformation()
+        ).T
+        if not np.allclose(self._wrist_in_flange, mount, atol=1e-6):
+            raise RuntimeError("RoboLab did not apply the pickup wrist mount")
+        for _ in range(3):
+            self.env.sim.render()
+        camera.update(0.0, force_recompute=True)
+        self._wrist_k = np.array(
+            [[909.875, 0, 642.1258], [0, 908.881, 377.137], [0, 0, 1]]
+        )
+        self._wrist_affine = (
+            self._wrist_k @ np.linalg.inv(_numpy(camera.data.intrinsic_matrices[0]))
+        )[:2]
+
+    def _wrist_image(self, image: np.ndarray, *, depth: bool = False) -> np.ndarray:
+        if self._wrist_affine is None:
+            return image
+        import cv2
+
+        return cv2.warpAffine(
+            image,
+            self._wrist_affine,
+            image.shape[1::-1],
+            flags=cv2.INTER_NEAREST if depth else cv2.INTER_LINEAR,
+        )
 
     def coordinate_calibration(self) -> dict[str, Any]:
         """Return the measured mounting frame and grasp-axis calibration."""
@@ -244,6 +309,11 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
             "flange_quaternion_wxyz": quat[0],
             "tcp_world_xyz": pads.mean(axis=0),
             "pad_centres_world_m": pads,
+            **(
+                {"arm_joint_pos": _numpy(data.joint_pos[0, self._pickup_joints])}
+                if self._pickup_joints is not None
+                else {}
+            ),
             "opening": float(np.clip(1 - native_close, 0, 1)),
             "status": self.get_status(),
         }
@@ -278,6 +348,13 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
                 "intrinsic_matrix": _numpy(data.intrinsic_matrices[0]),
                 "camera_to_world": camera_to_world,
             }
+            if name == "wrist_cam" and self._wrist_affine is not None:
+                frame = frames[name]
+                frame["color"] = self._wrist_image(frame["color"])
+                frame["distance_to_image_plane"] = self._wrist_image(
+                    frame["distance_to_image_plane"], depth=True
+                )
+                frame["intrinsic_matrix"] = self._wrist_k
         return {"vision": frames, "status": self.get_status()}
 
     def step_to(self, xyz, quaternion_wxyz, opening, expected_step) -> dict[str, Any]:
@@ -319,7 +396,24 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
             )
         )
         self.step_count += 1
+        if self.video is not None:
+            self.record_frame()
         return self.get_motion_state()
+
+    def record_frame(self) -> None:
+        """Write the two policy camera views at the simulator's control rate."""
+        import cv2
+
+        views = []
+        for name in CAMERAS:
+            rgb = _numpy(self.env.scene[name].data.output["rgb"][0, ..., :3])
+            if name == "wrist_cam":
+                rgb = self._wrist_image(rgb)
+            h, w = rgb.shape[:2]
+            views.append(
+                cv2.resize(rgb, (round(w * 360 / h), 360), interpolation=cv2.INTER_AREA)
+            )
+        self.video.write(np.concatenate(views, axis=1))
 
 
 def _install_contact_object_guard() -> None:
@@ -388,6 +482,7 @@ class RoboLabEpisodeRuntime:
             kit_args=kit_args,
         ).app
         self._scene = None
+        self._video = None
         self._scratch: TemporaryDirectory[str] | None = None
         self._scene_failed = False
 
@@ -445,7 +540,7 @@ class RoboLabEpisodeRuntime:
             self._scene = env
             env.reset_eval_state()
             env.reset(seed=seed)
-            return RoboLabEpisodeEnvFacade(
+            facade = RoboLabEpisodeEnvFacade(
                 env,
                 instruction_text(cfg.instruction),
                 {
@@ -457,6 +552,15 @@ class RoboLabEpisodeRuntime:
                     "num_envs": 1,
                 },
             )
+            if native_recording:
+                from robolab.core.utils.video_utils import VideoWriter
+
+                self._video = VideoWriter(
+                    str(save_dir / "rollout.mp4"), round(1 / env.step_dt)
+                )
+                facade.video = self._video
+                facade.record_frame()
+            return facade
         except BaseException:
             self._scene_failed = True
             try:
@@ -467,6 +571,7 @@ class RoboLabEpisodeRuntime:
 
     def _release_scene(self) -> None:
         env, self._scene = self._scene, None
+        video, self._video = self._video, None
         scratch, self._scratch = self._scratch, None
         try:
             if env is not None:
@@ -474,6 +579,11 @@ class RoboLabEpisodeRuntime:
                 from robolab.core.world.world_state import clear_world_cache
 
                 try:
+                    if video is not None:
+                        video.release()
+                        Path(video.video_path).with_name("environment_result.json").write_text(
+                            json.dumps(env.get_env_results()[0]) + "\n"
+                        )
                     end_episode(env)
                 finally:
                     try:
